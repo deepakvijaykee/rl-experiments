@@ -1,20 +1,16 @@
 # Evidence sweep manifest
 
-The exact commands that produced the tables in [`results_matrix.md`](results_matrix.md). Run from the repository root. The trainer picks CUDA automatically when PyTorch can see a GPU.
+Exact commands reproducing every table in [`results_matrix.md`](results_matrix.md). Run from the repository root; the trainer uses CUDA automatically when PyTorch detects a GPU. Every sweep runs three seeds at `batch_size=96` on short toy horizons designed to isolate method orderings and failure shapes cleanly on a single GPU.
 
-Each sweep is small on purpose: three seeds, `batch_size=96`, and short toy-task horizons. They are regime checks and not benchmark claims, so what each table is good for is the ordering between methods and the shape of each failure mode. The absolute numbers move with seed and horizon and carry much less.
-
-Every section below states why its configuration is what it is. The commands are only half of a reproduction, since a sweep run at the wrong horizon or the wrong buffer capacity reproduces the syntax and not the experiment, and two of the sweeps here were originally read wrong for exactly that reason.
-
-Regenerate the figures after the sweeps complete:
+Regenerate all six figures after the sweeps finish:
 
 ```bash
 python rl_sandbox/analysis/plot_evidence.py
 ```
 
-## Token-reversal influence baselines
+## Clean influence baselines
 
-The clean-reward reference point that every other sweep is read against. Grouped methods get `--group_size 8 --inner_epochs 4` so that GRPO and TPO see identical rollout budgets, which is the condition that makes the information-per-group comparison meaningful. Changing either one turns it into a compute comparison instead.
+Grouped methods use `--group_size 8 --inner_epochs 4` so `GRPO` and `TPO` share identical rollout and update budgets.
 
 ```bash
 python -m rl_sandbox.train --task token_reversal --method DG --batch_size 96 --num_steps 300 --eval_every 20 --num_seeds 3 --output results/dg_token.csv
@@ -22,9 +18,9 @@ python -m rl_sandbox.train --task token_reversal --method GRPO --batch_size 96 -
 python -m rl_sandbox.train --task token_reversal --method TPO --batch_size 96 --group_size 8 --inner_epochs 4 --num_steps 300 --eval_every 20 --num_seeds 3 --output results/tpo_token.csv
 ```
 
-## Reward-noise robustness
+## False-positive reward noise
 
-All commands use `--reward_noise 0.2 --reward_noise_mode false_positive_rare_token`. The noise mode matters as much as the rate: false positives on rare tokens are the failure a verifier or judge actually produces, and a symmetric noise model would let a method look robust by simply averaging the noise away. The three `FilteredDG` thresholds are in the manifest because the method's behavior is threshold-dominated, and reporting only the default would hide that the proxy has degenerated into a batch-level switch.
+Uses `--reward_noise 0.2 --reward_noise_mode false_positive_rare_token` to mimic asymmetric verifier false positives rather than symmetric zero-mean noise that averages out over batches. All three `FilteredDG` thresholds are included to expose the all-or-nothing batch cliff created by the ungrouped standard-deviation proxy. Because these commands run strictly on-policy (`delay=0`, `inner_epochs=1`), `ASPO` and `R2VPO` have ratio 1 identically and act as ungated policy-gradient baselines; add `--delay > 0` or `--inner_epochs > 1` to activate their ratio mechanisms.
 
 ```bash
 python -m rl_sandbox.train --task token_reversal --method DG --batch_size 96 --reward_noise 0.2 --reward_noise_mode false_positive_rare_token --num_steps 300 --eval_every 20 --num_seeds 3 --output results/noise_dg_false_positive_rare.csv
@@ -37,9 +33,9 @@ python -m rl_sandbox.train --task token_reversal --method ASPO --batch_size 96 -
 python -m rl_sandbox.train --task token_reversal --method R2VPO --batch_size 96 --reward_noise 0.2 --reward_noise_mode false_positive_rare_token --num_steps 300 --eval_every 20 --num_seeds 3 --output results/noise_r2vpo_false_positive_rare.csv
 ```
 
-## Reward-chain dense correction
+## Dense correction on reward chains
 
-1500 steps is the evidence horizon. The shorter 300-step probes are under-budget for exact-match `chain_reversal`: even the supervised baseline does not finish in time, so no method has room to demonstrate dense correction at the shorter horizon.
+Requires 1500 steps on `chain_reversal`: at 300 steps even supervised `CE` remains near 0.99 exact-match error, leaving no room to observe convergence speedups.
 
 ```bash
 python -m rl_sandbox.train --task chain_reversal --method CE --batch_size 96 --num_steps 1500 --eval_every 50 --num_seeds 3 --output results/chain_ce_1500.csv
@@ -49,7 +45,7 @@ python -m rl_sandbox.train --task chain_reversal --method SCOPELite --batch_size
 
 ## Freshness-aware replay
 
-Capacity 5 at delay 4 is the fixed-age regime, where every sample in the buffer is exactly 4 steps old. Capacity 32 is the stress test that decouples capacity from sample age, letting the age distribution spread.
+Capacity 5 at `--delay 4` creates a fixed-age control where every eligible entry is exactly 4 steps old. Capacity 32 decouples capacity from minimum delay and lets the age distribution spread so freshness decay is actually tested.
 
 ```bash
 python -m rl_sandbox.train --task token_reversal --method DG --batch_size 96 --delay 4 --num_steps 300 --eval_every 20 --num_seeds 3 --output results/replay_dg_delay4.csv
@@ -60,9 +56,9 @@ python -m rl_sandbox.train --task token_reversal --method FreshDG --batch_size 9
 python -m rl_sandbox.train --task token_reversal --method FreshDG --batch_size 96 --delay 4 --replay_capacity 32 --replay_age_decay 0.5 --num_steps 300 --eval_every 20 --num_seeds 3 --output results/replay_freshdg_decay05_delay4.csv
 ```
 
-## Masked-reversal partial credit
+## Partial credit (`masked_reversal`)
 
-Both the scored and unscored error columns have to be logged for this sweep to mean anything, since the scored column alone makes every method look successful. Grouped methods take `--group_size 8` and the token-candidate methods additionally take `--inner_epochs 4`, matching the influence sweep so the two are readable side by side.
+Logs both scored and unscored token error so routing gains cannot be confused with signal creation. Grouped methods take `--group_size 8` and token-candidate methods also take `--inner_epochs 4`, matching the clean influence baseline.
 
 ```bash
 python -m rl_sandbox.train --task masked_reversal --method CE --batch_size 96 --num_steps 300 --eval_every 20 --num_seeds 3 --output results/masked_axis_ce.csv
@@ -75,7 +71,7 @@ python -m rl_sandbox.train --task masked_reversal --method GRPOToken --batch_siz
 
 ## Entropy-collapse diagnostics
 
-`--entropy_diagnostics true` is what turns on the per-step entropy decomposition, without which the collapse is only visible after the fact in the final entropy value. The horizon matters here more than elsewhere: GRPO crosses the 0.1 entropy threshold around step 53, so a sweep shorter than roughly 100 steps would record the collapse without ever showing the flat test-error curve that follows it.
+Enables `--entropy_diagnostics true` to log per-step entropy changes and positive-advantage entropy drops alongside accuracy. Running 300 steps captures both early collapse (`GRPO` crosses 0.1 around step 53) and the flattened accuracy curve that follows. As in the noise sweep, `ASPO` and `R2VPO` run on-policy here (`delay=0`, `inner_epochs=1`) and reduce to ungated policy gradient.
 
 ```bash
 python -m rl_sandbox.train --task token_reversal --method DG --batch_size 96 --entropy_diagnostics true --num_steps 300 --eval_every 20 --num_seeds 3 --output results/entropy_dg.csv

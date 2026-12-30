@@ -1,51 +1,46 @@
 # pedagogy_sandbox
 
-A toy Pedagogical RL sandbox for privileged rollout acquisition, following the algorithmic pieces described in [Pedagogical RL](https://noahziems.com/pedagogical-rl).
+A toy sandbox for Pedagogical RL, implementing the core algorithmic structure of [Pedagogical RL](https://noahziems.com/pedagogical-rl).
 
-Pedagogical RL does not fit the scalar `rl_sandbox.Batch` contract. A training step owns two policies: a privileged self-teacher conditioned on $(x, c)$ and an unprivileged student conditioned only on $x$. The teacher is trained with GRPO against a reward scored by the frozen student, after which the student assimilates teacher rollouts through a token-level imitation loss gated by its own surprisal. Keeping this package separate is what makes that two-policy contract visible.
+This package addresses the intersection of two bottlenecks exposed elsewhere in the repository. [`learnability_sandbox/`](../learnability_sandbox/) shows why purely on-policy RL stalls in the cold regime: when a student cannot yet solve a task, every rollout fails, group-centered advantages vanish, and extra on-policy sampling creates no task direction. Privileged rollout acquisition crosses that barrier by letting a teacher that sees the answer generate correct trajectories, yet blindly imitating a privileged teacher walks straight into the support-mismatch wall studied in [`opd_sandbox/`](../opd_sandbox/): a correct trajectory far outside the student's current distribution forces large, destabilizing imitation updates.
 
-## The problem it is built around
+Pedagogical RL resolves both problems by making student learnability part of the teacher's RL reward. Because each step maintains two policies (initialized as copies of the same base `CausalTransformer`) and two prompt views, a privileged teacher seeing $(x, c)$ and an unprivileged student seeing only $x$, the protocol does not fit `rl_sandbox.Batch` and lives in its own package.
 
-A purely on-policy student can only receive credit for behavior it already samples. On a task it cannot yet solve, its rollouts are uniformly wrong, the group-centered advantage is zero, and no amount of further sampling produces a direction to move in. This is the cold boundary that [`learnability_sandbox`](../learnability_sandbox/) makes precise, and privileged rollout acquisition is one way across it: let a policy that can see the answer generate the successful trajectories, then hand them to the student.
+## Why the teacher reward is multiplicative and spike-aware
 
-The difficulty is that correct trajectories are not automatically useful ones. A teacher with the answer in context can produce a solution that is right and still lands so far outside the student's current distribution that imitating it is a large, badly-conditioned jump rather than a lesson. What separates Pedagogical RL from ordinary privileged distillation is that it makes this the teacher's problem: the teacher is scored not on whether its trajectory was correct, but on whether the trajectory was correct *and* the student could absorb it.
+During the teacher step, rollouts sampled from the privileged teacher are scored by the frozen student and rewarded with the product of task correctness and a learnability factor in $(0, 1]$:
 
-## Why the reward is a product
+```math
+R_{\text{pedagogy}} = R(x, c, \tau)\, G_{\text{spike}}(\tau \mid x), \qquad G_{\text{spike}}(\tau \mid x) = \exp\bigl(-\lambda \cdot \text{spike\_penalty}\bigr)
+```
 
-The pedagogy reward is $R(x, c, \tau)\, G_{\text{spike}}(\tau \mid x)$, where $R$ is task success and $G_{\text{spike}}$ is a learnability term in $(0, 1]$ computed by scoring the trajectory under the frozen student. Because both factors multiply, both are necessary. A correct trajectory the student cannot follow is discounted toward zero, and an easy trajectory that fails the task is worth exactly zero no matter how familiar it looks.
+where $\lambda$ is `--learnability_lambda`. Multiplying the two factors enforces a strict conjunction: an incorrect solution earns zero regardless of how familiar its tokens look to the student, and a correct solution the student cannot follow is discounted toward zero. An additive penalty such as $R - \lambda \cdot \mathrm{NLL}$ (implemented here as the `TeacherRL` ablation) allows a wrong completion to buy back reward simply by being predictable, introducing a real trade-off between correctness and ease that the product form forbids.
 
-That is what `TeacherRL` is in the package to test. It uses the additive form $R - \lambda \cdot \mathrm{NLL}$ instead, and the difference is not cosmetic. Under an additive reward a wrong trajectory can buy back score simply by being predictable, so the teacher faces a genuine trade between being right and being easy. The product form forbids that trade by construction, which is the structural claim worth isolating.
-
-The learnability term itself is built from the per-position surprise gap
+The learnability penalty itself is designed around a single failure mode of sequence averages. A trajectory that matches the student comfortably on nineteen tokens but jumps through one impossible step is not a learnable trajectory, yet averaging surprisal across all twenty positions washes that single blocking step out. `spike_learnability` instead measures the per-position surprise gap under the frozen student,
 
 ```math
 \text{gap}_t = \max_a \log \pi_{\text{student}}(a \mid s_t) - \log \pi_{\text{student}}(a_t \mid s_t)
 ```
 
-which is zero exactly when the student would already have chosen the teacher's token at that position and grows with how far the teacher's choice sits from the student's own preference. Those per-position gaps are then combined with a log-sum-exp at inverse temperature `beta`, which interpolates between the mean gap as `beta` approaches zero and the maximum gap as `beta` grows. The soft maximum is the point of the design, and it is why the term is spike-aware rather than an average surprisal. A trajectory that is comfortable everywhere except at one step the student has no chance of producing is not a learnable trajectory, but averaging over positions hides exactly that step, since one impossible position among twenty barely moves a mean. Taking something close to a maximum instead lets a single blocking position veto the trajectory, which is what a blocker actually does to the student's ability to follow it.
+which vanishes when the student already ranks the teacher's token first and grows as the teacher moves further off the student's mode. Those gaps are aggregated across positions with a length-normalized log-sum-exp at inverse temperature $\beta$ (`--spike_beta`):
 
-The toy task is built so that the teacher has room to exercise this. The student sees two input tokens and must emit a short trajectory whose final token is the modular sum, while the teacher sees the same input plus the privileged answer. The scratch tokens before the final answer are unconstrained, so many trajectories reach the same correct answer and differ only in how the teacher got there. Those scratch positions are the degrees of freedom the learnability term selects over, and without them the teacher would have nothing to choose between, collapsing the reward back to task success alone.
+```math
+\text{spike\_penalty} = \frac{1}{\beta}\left(\log \sum_{t=1}^{T} \exp(\beta\,\text{gap}_t) - \log T\right)
+```
 
-## Why the student gate points the way it does
+As $\beta \to 0$, this converges to the mean surprise gap; as $\beta$ grows, it approaches the maximum gap across the trajectory, allowing a single blocking token to veto an otherwise comfortable solution.
 
-The student side assimilates teacher rollouts with a token-level imitation loss weighted by $\mathrm{sigmoid}(\kappa\,(\log \pi_{\text{student}}(a_t) - \gamma))$. The weight sits near one on tokens the student already assigns high probability and near zero on tokens it finds surprising. That is the reverse of hard-example mining, and the reversal is easy to read past: the most surprising tokens are precisely the ones this objective ignores.
+## Why the student assimilation gate suppresses surprising tokens
 
-Read alongside the teacher reward, the two pieces push the same way. The teacher reward selects trajectories with no surprise spikes, and the student gate skips whatever spikes survive that selection, so the update stays inside the neighborhood where the student's current distribution already puts mass. The gate weights are recomputed under the current student for each assimilation batch rather than cached, which they have to be, since the gate is defined relative to a student that moves during assimilation and stale weights would gate against a model that no longer exists.
+After updating the teacher with GRPO, the student assimilates a fresh batch of `group_size=1` teacher rollouts under a token-level cross-entropy loss weighted by $\mathrm{sigmoid}\bigl(\kappa\,(\log \pi_{\text{student}}(a_t \mid s_t) - \gamma)\bigr)$ (`--gate_kappa`, `--gate_gamma`), normalized by the sum of weights per sequence. Notice the direction of the gate: it assigns weight near 1 to tokens the student already finds somewhat plausible and weight near 0 to tokens it finds highly surprising. That is the exact opposite of hard-example mining, and it aligns the two halves of the algorithm around the same boundary. The teacher reward filters out trajectories containing severe surprise spikes, and the student gate skips any residual spikes that still slip through, keeping imitation inside the student's reachable neighborhood. Gate weights are recomputed under the live student on every assimilation batch rather than cached from the teacher rollout so gating always tracks the student's current distribution.
 
-## What the local implementation keeps
+## Task, baselines, and scope
 
-The scoped implementation is an online alternating toy instantiation that keeps the pieces defining the algorithm:
+`HintedArithmeticTask` gives the student two input tokens and asks for a short completion ending in their modular sum; the privileged teacher sees the same inputs plus the target answer. Because the intermediate scratch tokens before the final answer are unconstrained, many distinct trajectories achieve task reward 1 while differing sharply in how natural they look to the student. Those scratch positions give the learnability term real degrees of freedom to select over.
 
-- Teacher-side GRPO over privileged rollouts.
-- Product-form pedagogy reward $R(x, c, \tau)\, G_{\text{spike}}(\tau \mid x)$.
-- Spike-aware learnability using the log-sum-exp surprise-gap penalty from the blog post.
-- Surprisal-gated student imitation, with weights recomputed under the current student for each assimilation batch.
-- `TeacherRL` as the additive, spike-oblivious ablation, $R - \lambda \cdot \mathrm{NLL}$, followed by vanilla SFT into the student.
-- `StudentGRPO` as the purely on-policy baseline, which is the arm that has to cross the cold boundary without help.
+Three methods run through the same alternating loop: `PedagogicalRL` (teacher GRPO on $R \cdot G_{\text{spike}}$ plus surprisal-gated student imitation), `TeacherRL` (additive, spike-oblivious teacher reward $R - \lambda \cdot \text{avg\_surprisal}$ followed by plain student SFT), and `StudentGRPO` (purely on-policy student GRPO with no teacher). Large-model serving, learned process verifiers, distributed rollout workers, and benchmark claims on the original post's MATH or RiR evaluations remain out of scope.
 
-Out of scope: large-model serving, learned process verifiers, distributed rollout workers, and any claim about the paper's MATH or RiR numbers.
-
-## Run
+## Running
 
 ```bash
 python -m pedagogy_sandbox.train \
@@ -64,8 +59,10 @@ python -m pedagogy_sandbox.train --method StudentGRPO
 python -m pedagogy_sandbox.train --method TeacherRL
 ```
 
-## What to read off the run
+## Reading the training diagnostics
 
-The metrics that decide whether the mechanism is behaving as intended are `task_reward`, `pedagogy_reward`, `learnability`, `spike_penalty`, `max_surprise_gap`, `assim_gate_mean`, `teacher_sample_task_reward`, and the student `test_error`.
+The logged metrics reveal whether the two-policy loop stays coupled when read in pairs:
 
-The pairs matter more than the individual numbers. Reading `task_reward` beside `pedagogy_reward` shows how much of the teacher's task success is surviving the learnability discount, and a wide and widening gap means the teacher is solving the task in ways the student cannot use. Reading `spike_penalty` beside `max_surprise_gap` separates a trajectory that is uniformly slightly unfamiliar from one carrying a single blocking position, which is the distinction the soft maximum exists to make. And `assim_gate_mean` reports how much of each teacher trajectory the student is actually willing to imitate, so a gate mean collapsing toward zero says assimilation has quietly stopped even while the teacher's own reward curve continues to look healthy.
+- `task_reward` beside `pedagogy_reward` (and `learnability`): a widening gap shows the teacher solving the task through trajectories the student cannot absorb.
+- `spike_penalty` beside `max_surprise_gap`: distinguishes uniformly slightly unfamiliar completions from completions blocked by one hard token.
+- `assim_gate_mean` beside `test_error` and `teacher_sample_task_reward`: if `assim_gate_mean` collapses toward zero, student assimilation has quietly stalled even while the teacher's own accuracy continues to rise.

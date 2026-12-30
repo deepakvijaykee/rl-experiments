@@ -1,19 +1,18 @@
-# Top-k stability
+# Cold-start top-k stability
 
-The OPD literature reaches for top-k truncation as an efficiency and stability lever. The question this run asks is what happens to top-k when the overlap assumption it implicitly relies on is violated. A cold-start setting answers that cleanly. With a random student, no SFT alignment, no same-family teacher, and a smoothed oracle teacher, the student has no structural reason yet to share local support with the teacher. That is where the support-restriction trick is most plausibly broken, and where the failure mode should appear in its starkest form.
+Top-k support truncation is widely used in LLM on-policy distillation to cut memory and stabilize training. In typical LLM pipelines, however, the student already shares substantial local support with the teacher through same-family initialization or prior SFT. Here we stress-test the opposite boundary: a randomly initialized student trained from scratch against a smoothed one-hot oracle teacher on `reversal` (`vocab_size=8`, giving 9 action tokens including the separator).
 
-The top-k variant implemented here is intentionally literal:
+The truncated loss is intentionally literal and unnormalized:
 
 ```math
-\sum_{a \in \text{student top-}k} \pi_{\text{student}}(a \mid s)\,
-\bigl(\log \pi_{\text{student}}(a \mid s) - \log \pi_{\text{teacher}}(a \mid s)\bigr)
+\mathcal{L}_k = \sum_{a \in S_k} \pi_{\text{student}}(a \mid s)\,\bigl(\log \pi_{\text{student}}(a \mid s) - \log \pi_{\text{teacher}}(a \mid s)\bigr)
 ```
 
-It is not renormalized over the selected support. With $k$ equal to the full vocabulary it reduces to ordinary reverse KL, and with $k$ small it tests whether the student's current high-probability support already contains the teacher's useful tokens. Leaving it unnormalized is what keeps the diagnostic honest, since renormalizing over the retained support would make the omitted teacher mass invisible to the loss, and that omitted mass is the whole subject of the experiment.
+where $S_k$ is the student's current top-$k$ action set. Setting $k$ equal to the vocabulary recovers exact reverse KL. Leaving the sum unnormalized over $S_k$ is deliberate: renormalizing would conceal omitted teacher probability mass from the objective, whereas the failure mode we want to inspect lives inside that omitted mass.
 
-## Command
+## Reproduction
 
-Run from the repository root:
+Run from the repository root (about 74 seconds locally; writes `opd_sandbox/analysis/results/topk_stability.csv`, `opd_sandbox/analysis/results/topk_stability.png`, and per-variant CSVs):
 
 ```bash
 python -m opd_sandbox.experiments.topk_stability \
@@ -28,11 +27,11 @@ python -m opd_sandbox.experiments.topk_stability \
   --output_dir opd_sandbox/analysis/results
 ```
 
-This writes `opd_sandbox/analysis/results/topk_stability.csv`, `opd_sandbox/analysis/results/topk_stability.png`, and per-variant CSVs in the same directory, and it finishes in about 74 seconds locally. That runtime is most of the argument for asking the question here first. Whether support truncation has a precondition is settleable over a coffee break at this scale, and it would cost a GPU-week to settle at any other.
+## Results
 
-## Result
+All values are mean (sample SD) across three seeds.
 
-The headline comparison is the final greedy evaluation at step 300, where the question is simply whether each variant learned the task at all. Every table below reports the mean across three seeds, with the standard error in parentheses.
+Final greedy evaluation at step 300:
 
 | Variant | Test error | Entropy |
 | --- | ---: | ---: |
@@ -42,7 +41,7 @@ The headline comparison is the final greedy evaluation at step 300, where the qu
 | `topk_rkl_k2` | 0.8538 (0.0051) | 2.1972 (0.0000) |
 | `topk_rkl_k4` | 0.8491 (0.0367) | 2.1972 (0.0000) |
 
-Those error numbers say the top-k runs failed but not how. The diagnostics logged at step 280 narrow it down, and the column to watch is top-1 agreement, which measures whether the student has come to prefer the same token the teacher does.
+Step-280 behavioral diagnostics:
 
 | Variant | Reverse KL | Top-1 agreement | Overlap@4 | Reward |
 | --- | ---: | ---: | ---: | ---: |
@@ -52,9 +51,7 @@ Those error numbers say the top-k runs failed but not how. The diagnostics logge
 | `topk_rkl_k2` | 5.7913 (0.0007) | 0.1276 (0.0439) | 0.4365 (0.1227) | 0.1087 (0.0141) |
 | `topk_rkl_k4` | 5.7902 (0.0005) | 0.1517 (0.0130) | 0.5145 (0.0384) | 0.1074 (0.0137) |
 
-`Overlap@4` is useful only as a rough support diagnostic in this toy. The oracle teacher has one high-probability target token and a uniform tail over wrong tokens, which makes the teacher's non-target top-k entries depend partly on tie-breaking. Top-1 agreement, sampled reward, and teacher mass on the student's selected support carry the cleaner signal.
-
-That leaves one candidate explanation to eliminate. If the truncated runs simply retained too little teacher mass, then widening $k$ should have rescued them, so it is worth looking at how much teacher probability each selected support actually captured at step 280.
+Captured probability mass on the student's selected top-$k$ set at step 280:
 
 | Variant | Student top-k mass | Teacher mass on student top-k |
 | --- | ---: | ---: |
@@ -62,18 +59,23 @@ That leaves one candidate explanation to eliminate. If the truncated runs simply
 | `topk_rkl_k2` | 0.2242 (0.0002) | 0.2552 (0.0517) |
 | `topk_rkl_k4` | 0.4469 (0.0002) | 0.5299 (0.0417) |
 
-The entropy value $2.197$ is approximately $\log 9$, the uniform entropy over the task's nine action tokens. The top-k runs therefore do not collapse to a wrong sharp mode. They fail by staying nearly uniform and never acquiring the teacher's target-token support in the first place.
+`Overlap@4` is noisy under a smoothed one-hot teacher because every wrong token has the same tiny probability, so non-target entries depend on tie-breaking. Top-1 agreement, reward, and teacher mass on the retained support provide the reliable behavioral read.
 
-## Interpretation
+## Why cold-start top-k locks the student onto uniform
 
-Full-vocabulary reverse KL learns the task almost perfectly, and sampled-token OPD gets there too, much more slowly and noisily. Student-top-k truncation does not get there at all: it fails from a cold start for every $k$ tested, with entropy pinned at the uniform value throughout training. A failure that specific points at a mechanism, and the mechanism sits in the structure of the reverse-KL gradient.
+Full-vocabulary reverse KL solves the task almost cleanly (0.0045 error), and even noisy `sampled_pg` learns substantially (0.6350 error, 0.36 top-1 agreement). Every student-top-$k$ run fails completely, pinning entropy at 2.1972, which is $\log 9$ to four decimal places: a completely uniform policy over the nine actions. Rather than collapsing onto a wrong mode, the policy refuses to break symmetry at all.
 
-For each action in the support, the per-action gradient term is `pi_student(a|s) * (grad log pi_student(a|s) - grad log pi_teacher(a|s))`, summed across the actions inside the truncated support. Every term carries a weight of the student's own probability on that action, so teacher mass lying outside the student's top-k contributes exactly zero. Early in training the student is essentially uniform, its top-k for any given prefix is largely arbitrary, and the teacher's preferred token frequently falls outside it. Widening $k$ from 1 to 4 does raise teacher mass on the selected support from 0.14 to 0.53, and it never reaches the regime where the objective acquires the right local asymmetry, because what is missing is directional and no amount of retained mass supplies a direction. The optimizer gets no signal whatsoever pulling probability toward a token it is not currently considering.
+Differentiating $\mathcal{L}_k$ with respect to student parameters $\theta$ (with fixed teacher, so $\nabla_\theta \log \pi_{\text{teacher}} = 0$, treating the discrete mask $S_k$ as fixed) reveals why this happens even at $k=4$, where the top-4 captures 0.53 of teacher mass:
 
-A second and quieter problem sits underneath that one. The truncated objective and the task stop agreeing about what improvement means, because the truncated KL value can be driven toward zero simply by spreading the student more uniformly over the retained support. That satisfies the loss while creating none of the local teacher-student agreement the task requires, so any single number tracking only the loss will report progress straight through the failure.
+```math
+\nabla_\theta \mathcal{L}_k = \sum_{a \in S_k} \pi_{\text{student}}(a \mid s)\,\bigl(\log \pi_{\text{student}}(a \mid s) - \log \pi_{\text{teacher}}(a \mid s) + 1\bigr)\,\nabla_\theta \log \pi_{\text{student}}(a \mid s)
+```
 
-This is the small-scale analog of the OPD overlap caveat. Top-k OPD is a stability tool only when the student and teacher already share enough local support. In the large-model OPD setting that overlap usually comes for free, from a same-family teacher, an SFT cold start, or both. From an unaligned cold start, top-k truncation can remove the very signal that would have created overlap.
+Evaluate the bracketed weight near a uniform student ($\pi_{\text{student}}(a) \approx 1/9$) against our smoothed oracle ($\pi_{\text{teacher}} = 0.999$ on the target, $10^{-3}/8 = 1.25 \times 10^{-4}$ on every wrong token):
 
-## Scope
+- On any wrong token inside $S_k$, $\log \pi_{\text{student}} - \log \pi_{\text{teacher}} + 1 \approx \log(889) + 1 \approx +7.8$, creating a strong downward push.
+- On the target token (when it happens to land inside $S_k$), $\log \pi_{\text{student}} - \log \pi_{\text{teacher}} + 1 \approx \log(1/9) + 1 \approx -1.2$, a much weaker upward pull.
 
-What carries over from this toy is the qualitative claim, not the numbers: student-top-k truncation is unreliable as a cold-start objective whenever teacher mass is not already concentrated in the student's selected support. The cold-start setup is what makes the run a stress test of the support-overlap assumption rather than a comparison of efficiency trade-offs. The aligned same-family LLM setups the OPD literature usually describes start from a different regime, where the overlap is given and the question moves on to how to use the budget more efficiently.
+Two consequences follow immediately. First, whenever the target lies outside $S_k$, every retained token gets pushed down hard, leaking probability out to the $V - k$ excluded tokens and dragging the top-$k$ right back toward $1/9$. Second, even at $k=4$ on positions where the target *is* included, three retained wrong tokens each push downward with weight $+7.8$ against one target pulling upward with weight $-1.2$, still leaking net probability into the excluded tail and rotating the top-4 mask. Meanwhile, the unnormalized loss $\mathcal{L}_k$ can shrink simply by lowering $\pi_{\text{student}}(a)$ over $S_k$ toward uniformity, so a loss-only monitor sees apparent progress while the policy stays completely flat.
+
+This is the toy counterpart of the support-overlap assumption in LLM OPD. Student-top-$k$ truncation works as an efficiency and stability tool once the student already concentrates mass on teacher-favored tokens; applied from an unaligned cold start, it destroys the very symmetry-breaking signal needed to reach that regime.

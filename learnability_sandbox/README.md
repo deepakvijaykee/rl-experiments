@@ -1,96 +1,78 @@
-# Policy-Environment Learnability
+# Policy–Environment Learnability
 
-Sparse terminal reward can train a policy only when the current policy, the environment, and the rollout allocation jointly produce contrasting outcomes. This sandbox studies that boundary, and it comes before any optimizer comparison, because a batch with no contrast in it makes every update rule look alike.
-
-`rl_sandbox` asks how an update rule weights a batch that has already been collected. The question here sits one step upstream: whether the batch carries a task direction at all, and whether the policy tokens receiving credit could have changed the outcome. That second question turns out to organize the whole relationship between pretraining, SFT, distillation, and online RL, since each stage changes which successful trajectories the next stage can see and therefore learn from.
+Sparse terminal reward trains a policy only when the current policy, the environment, and the rollout budget jointly produce contrasting outcomes. Elsewhere in this repository, [`rl_sandbox/`](../rl_sandbox/) asks how an optimizer should weight a batch once rewards arrive, while [`opd_sandbox/`](../opd_sandbox/) and [`pedagogy_sandbox/`](../pedagogy_sandbox/) ask how teacher supervision or privileged context can substitute when online RL stalls. This package works one step upstream of all of them, asking whether an on-policy batch carries a usable task direction at all and whether the policy tokens receiving credit could actually have changed the terminal outcome.
 
 ## The reward-contrast boundary
 
-Consider a task with a unique successful path and $D$ uncertain decisions. If the policy selects the correct action with probability $p_t$ at decision $t$, the probability of a successful trajectory is
+Consider a task with a unique successful path spanning $D$ uncertain decisions. If the policy chooses the right action with probability $p_t$ at decision $t$, the probability of completing the trajectory is
 
 ```math
-q = \prod_t p_t
+q = \prod_{t=1}^{D} p_t
 ```
 
-For the homogeneous analytical environment, $p_t = p$ and $q = p^D$. A group-centered estimator with $K$ trajectories receives a nonzero task direction only when the group contains both successes and failures, because a group whose rewards are all identical centers to zero. The probability of drawing a mixed group is
+which reduces to $q = p^D$ when per-decision accuracy is uniform. Under any group-centered estimator drawing $K$ trajectories per prompt, all-failure and all-success groups center to zero advantage. A prompt yields a nonzero task direction only when its group contains at least one success and one failure, which occurs with probability
 
 ```math
 M(q, K) = 1 - q^K - (1 - q)^K
 ```
 
-This produces three learning regimes:
+This single curve partitions any task population into three regimes: a **cold** regime ($qK \ll 1$) where groups are almost always all-failure and online outcome RL sees no direction; a **contrastive** regime where successes and failures coexist inside groups and relative advantages reinforce correct actions; and a **saturated** regime ($(1 - q)K \ll 1$) where groups are almost always all-success and centered rewards vanish again.
 
-- **Cold**, where the product $qK$ falls far below one. Groups are almost always all-failure, so an on-policy outcome reward supplies no direction.
-- **Contrastive**, where success and failure coexist within groups, so relative advantages can identify the behavior associated with reward.
-- **Saturated**, where $(1-q)K$ falls far below one. Groups are almost always all-success, and the centered reward again supplies no direction.
+Because $M(q, K)$ is substantial only across roughly a decade of $q$, scalar aggregates like `pass@1` conceal how trainable a checkpoint actually is. Two models with identical `pass@1` can place very different fractions of their tasks inside the contrastive window. The right state variable is therefore the task-level $q$ histogram, which we partition into fixed **shells** (explicitly set in [`transfer_shells.py`](transfer_shells.py) as **saturated** for $q \ge 0.9$, the **contrastive band** for $0.05 \le q < 0.9$, the **cold** shoulder for $10^{-3} \le q < 0.05$, and the **deep-cold** tail for $q < 10^{-3}$). Cold and deep-cold mass together form the **reservoir**: unsolved tasks that RL can still convert if they rise into the band.
 
-What this makes the useful object is a distribution over task-level $q$, and one aggregate accuracy cannot stand in for it. Two policies with identical pass@1 can place very different fractions of their tasks inside the contrastive regime, and that fraction is what decides how much of a batch carries gradient.
-
-Because $M(q, K)$ is appreciable only over a window of $q$ roughly a decade wide, it is convenient to speak of the task population as sitting in bands around that window. The **contrastive band** is the window itself, where online group RL can move mass. Above it sits **saturated** mass, already solved and no longer informative. Below it sits the **cold** shoulder, close enough that a modest improvement lifts a task into the band, and below that a **deep-cold** tail that no realistic amount of on-policy sampling will reach. The cold and deep-cold mass together form the **reservoir**: the supply of tasks that RL can still convert, drawn down as training proceeds. Throughout this document a **shell** means a fixed bin of that $q$ histogram, spaced by decade, which is the unit `transfer_shells.py` and the deconvolution in Result 6 report in.
-
-One strong simplifying assumption holds the reservoir picture together, and several results below exist to test it. Under the **diagonal approximation**, RL moves each task along its own $q$ and does nothing else, so a task converts because its own success probability rose into the band, never because learning on some other task generalized to it. Off-diagonal transfer, if it exists, would refill the reservoir from below at the same time as conversion drains it from above. Those two flows cancel in any aggregate accuracy number, which is why separating them takes the tail moments Result 6 measures.
+A sharp simplifying assumption organizes this reservoir picture, and several results below exist to test it. Under the **diagonal approximation**, online group RL moves each task only through its own mixed groups rather than via cross-task generalization from other prompts. If off-diagonal transfer is substantial, it refills the reservoir from below at the same time as conversion drains it from above. Because those two flows cancel in aggregate `pass@1`, separating them requires tracking tail statistics over training.
 
 ### Group size under a fixed rollout budget
 
-Increasing $K$ raises the probability that any one prompt group contains contrast. It also concentrates a fixed rollout budget on fewer prompts. With $B$ trajectories arranged into groups of size $K$,
+Splitting a fixed budget of $B$ trajectories into $B / K$ prompt groups of size $K$ yields
 
 ```math
 \begin{aligned}
-\text{expected successful trajectories} &= Bq \\
+\text{expected successful trajectories} &= B q \\
 \text{expected mixed prompt groups} &= \frac{B}{K}\, M(q, K)
 \end{aligned}
 ```
 
-Group size reorganizes the available successes and creates none of them. A larger group exposes more trajectories to a within-prompt baseline while reducing independent prompt coverage. That trade is why group size, curriculum, and SFT are not interchangeable remedies for sparse reward. Each one moves a different term of the same expression, so reaching for whichever is cheapest at hand can leave the binding term untouched.
+Increasing $K$ creates no new successes; it merely redistributes the same expected successes across fewer prompts to raise within-prompt contrast at the expense of independent prompt coverage. Group size, curriculum, and SFT therefore act on distinct terms of the learnability boundary and are not interchangeable fixes for sparse reward.
 
-## How training stages move the boundary
+### How training stages reshape the boundary
 
-The usual stage names hide the mechanism. Their roles become clearer when expressed through support, decision depth, and reward contrast.
+| Stage or intervention | Primary effect on the next stage |
+| --- | --- |
+| Stronger pretraining | Raises conditional competence and puts useful actions into support |
+| Reasoning-trace SFT | Raises trajectory support across intermediate decisions and teaches interaction format |
+| Answer-only SFT | Sharpens the final-answer mode without building comparable trajectory diversity |
+| Curriculum or task decomposition | Cuts effective decision depth $D$, moving cold tasks into the contrastive band |
+| Larger rollout groups | Trades prompt coverage for higher within-group contrast at fixed rollout count |
+| Off-policy distillation | Injects correct behaviors the student would rarely or never sample on its own |
+| On-policy distillation | Transfers teacher structure on student-visited states with lower mismatch |
+| Online RL | Converts reward contrast already present under the current policy |
 
-| Intervention | Primary effect on the next stage |
-|---|---|
-| More capable pretraining | Raises conditional competence and places useful actions in support |
-| Reasoning-trace SFT | Raises trajectory support across intermediate decisions and teaches the interaction format |
-| Answer-only SFT | Can improve the final-choice mode without creating comparable trajectory diversity |
-| Curriculum or task decomposition | Reduces effective decision depth and moves cold tasks into the contrastive regime |
-| Larger rollout groups | Changes within-prompt contrast and prompt coverage at fixed rollout cost |
-| Off-policy distillation | Injects useful actions that the student would rarely or never sample |
-| On-policy distillation | Transfers teacher structure on student-visited states with lower distribution mismatch |
-| Online RL | Exploits reward contrast already present under the current policy and environment |
+Viewed through support and contrast, SFT-then-RL and RL-zero obey the same mechanics. SFT is one way across the cold boundary, not the only one: strong pretraining, large rollout budgets, curricula, or privileged rollout acquisition ([`pedagogy_sandbox/`](../pedagogy_sandbox/)) can cross it as well. Off-policy teaching becomes irreplaceable specifically when correct actions have near-zero probability under the student. The upper boundary matters just as much and gets far less attention: once prompts saturate into all-success groups, additional binary-reward updates carry no task information, and further gains require harder tasks or finer verification.
 
-This reading reconciles SFT-dependent RL with RL-zero. SFT is one way to cross the cold boundary, and it is not the only one. A sufficiently capable pretrained policy, a large rollout budget, a curriculum, task decomposition, or an explicit exploration mechanism can each cross it without a separate SFT stage. What makes off-policy teaching uniquely useful is the case where correct behavior is absent from student rollouts altogether, since an on-policy objective cannot assign positive credit to a mode it never observes.
+## Mid-training, scaling laws, and five testable claims
 
-The upper boundary matters just as much and gets discussed far less. Once a task becomes all-success within groups, further updates on the same binary reward stop carrying task information entirely. At that point a harder curriculum, more granular verification, or a different task distribution creates more signal than another update on saturated prompts ever will.
+[*Understanding Reasoning from Pretraining to Post-Training*](https://arxiv.org/abs/2607.16097v1) fits empirical scaling laws along a from-scratch pretraining manifold where model size and pretraining tokens jointly parameterize downstream RL. Along that manifold, the paper documents four striking regularities without deriving them: log-linear RL reward curves, an RL slope growing with pretraining tokens, `pass@k` stagnation at large $k$, and a compute-optimal RL compute share rising from 5% to 28%. In its controlled chess pipeline, the paper also observes heterogeneous policy evolution under RL: sharpening already-preferred correct moves on easier states, surfacing buried correct moves on harder states, and occasionally amplifying wrong modes instead.
 
-## The headline question: mid-training plus RL
+Practical mid-training breaks that single-manifold parameterization. When a generically pretrained model undergoes thin domain adaptation, total domain loss decouples from general decision competence. Two checkpoints matched on total domain loss can carry very different $q$ histograms and behave completely differently under RL. In particular, if one adapted branch concentrates more mass inside the contrastive band while another retains a deeper reservoir, their RL curves should **cross**: the band-heavy branch wins at small RL compute because more tasks convert immediately, whereas the reservoir-heavy branch pulls ahead once the band drains. Along the paper's from-scratch manifold, initial RL accuracy and log-compute slope co-move, forbidding any crossing at matched pretraining loss.
 
-[Understanding Reasoning from Pretraining to Post-Training](https://arxiv.org/abs/2607.16097v1) fits its law along a from-scratch manifold, where model size and token count parameterize everything else. The regime practitioners actually work in breaks that parameterization: a large generically-trained model receives a comparatively thin domain adaptation, domain loss decouples from general capability, and the paper's coordinates stop being well-defined. Two checkpoints can share a domain loss and differ in everything that decides what RL will do with them.
+This frames the central question of the sandbox: **which checkpoint-local coordinate predicts RL's payoff regardless of training history, and what stopping rule for domain adaptation follows from it?** Underneath the aggregate scaling laws, the mechanistic question is whether pretraining and SFT aid RL by moving tasks into the contrastive band, and whether that mediator explains when RL sharpens, discovers, or amplifies wrong modes.
 
-The headline question of this sandbox follows directly: **which checkpoint-local coordinate predicts RL's payoff regardless of training history, and what stop rule for domain adaptation follows from it?** The work splits into two halves, one per domain. The *decoupling fork* runs in chess, where the candidate coordinate, decision-entropy-weighted loss, is exact because the legal move set gives the branching factor without approximation. The *math transfer* runs in the paper's OLMo-2, NuminaMath, and GSM8K plus MATH setting, which is the realistic regime and where the chess result predicts which proxy weighting should carry over.
+Two domains play complementary roles in testing this. **Chess** is our exact instrument: it ships released checkpoints, corpora, and RL curves organized into five difficulty bins `B1`–`B5` (easiest to hardest), and legal board moves provide the exact branching factor $b$ at every state. In [`coordinate_eval.py`](coordinate_eval.py), decision-entropy-weighted cross-entropy weights each uncertain decision's NLL by $\log_2(b)$, giving forced moves zero weight ($\log_2 1 = 0$) and wide tactical choices the largest weight without approximation. **Math** (OLMo-2 with NuminaMath, GSM8K, and MATH) is the realistic mid-training transfer target, where decision weighting requires a proxy such as answer-span restriction or verifier-step entropy.
 
-The sharpest pre-registrable form of the question is a crossing prediction. Take two mid-trained checkpoints matched on total domain loss but differing in band mass. Their RL curves should cross: the band-heavy branch wins at small RL compute because it has more tasks ready to convert immediately, while the branch with the deeper reservoir wins at large compute because it has more left to convert once the band drains. The paper's coordinates forbid a crossing, since $f$ and $g$ co-move along the from-scratch manifold. Nothing in the fork starts running until its quantitative predictions are pre-registered from the theory below.
+One theoretical object plausibly generates all four empirical regularities from the paper: a task-level $q$ distribution evolving under the band-limited operator $M(q, K)$. Writing that evolution down yields five falsifiable claims:
 
-## A first-principles program
+1. **Log-linear RL curves are a window artifact.** For depth-heterogeneous tasks ($q = p^D$), $\log q = D \log p$ is spaced linearly in depth, so each decade of RL compute converts a roughly constant task mass. This gives log-linear reward whose slope equals the task density per decade near the band, and predicts sub-log-linear bending once the reservoir depletes past step 1000 (where the published curves stop).
+2. **Total loss is the wrong coordinate off the from-scratch manifold.** Cross-entropy mixes calibration with decision competence, which mid-training decouples. Decision-entropy-weighted loss, mediated by contrast mass, should transfer across training histories without needing a separate mid-training scaling law.
+3. **`pass@k` cannot durably improve for $k$ above the training group size $K$.** Group-centered credit only reaches moves sampled inside a group (roughly $\pi(a) \gtrsim 1/K$), while policy sharpening drains tail probability below that threshold. The paper's $K=8$ runs improving `pass@8` without moving `pass@16` are one slice; sweeping $K$ is the causal test.
+4. **The compute-optimal RL share is a crossover condition.** Pretraining improves $q$ globally ($dq/dT$), whereas RL moves $q$ only inside the contrastive band ($dq/dC$). Equating their marginal returns derives the observed 5%–28% RL share and yields a mid-training stop rule: halt domain adaptation when decision-weighted loss plateaus, not when total loss does.
+5. **Wrong-mode amplification is partly a credit artifact.** In the released chess worker, teacher-forced reply replay keeps generating moves after an error and assigns the failed trajectory's sequence advantage to post-error tokens conditioned on incompatible reference replies (60% of sampled actions at horizon 6). Strict termination or post-error masking should cut wrong-mode amplification on harder bins `B3`–`B5` at matched compute.
 
-The paper reports four regularities it does not derive: a log-linear RL curve, a slope carried by pretraining tokens, pass@k stagnation, and a compute-optimal RL fraction that grows with budget. One theoretical object plausibly generates all four, namely the task-level success-probability distribution $q$ evolving under a band-limited learning operator, since on-policy group RL moves mass only inside the contrastive band $M(q, K)$. The program is to write that object down exactly, which the analytical environment makes possible because it computes the drift of $q$ in closed form, then derive the regularities as consequences and test each consequence on the released chess artifacts and on the paper's math setting.
+## Environments
 
-Five claims follow, each falsifiable.
+### Analytical unique-path environment
 
-1. **The log-linear law is a window artifact.** Depth-heterogeneous tasks ($q = p^D$) are log-uniformly spaced in $q$, because $\log q = D \log p$ is linear in depth. Each decade of RL compute therefore converts a near-constant task mass, which gives log-linear reward with a slope equal to the task density per decade near the band. The claim predicts sub-log-linear curvature once the reservoir depletes, which is checkable in released checkpoints past step 1000 but not in the published curves, which stop there.
-2. **Loss is the wrong coordinate off the from-scratch manifold.** Loss mixes calibration with decision competence, and mid-training decouples the two. The statistic that should transfer across training histories is decision-entropy-weighted loss, exact in chess by weighting each position by its legal-move branching, with contrast mass as the checkpoint-local mediator. This is the mid-training question in measurable form: if the coordinate really is checkpoint-local, mid-trained models need no new scaling law.
-3. **Pass@k cannot durably improve for k above the training group size.** Group-centered credit only reaches moves that were sampled within the group, which requires roughly $\pi(a) \ge 1/K$, while sharpening drains the tail below that threshold. The paper's K=8 runs improving pass@8 but not pass@16 are one data point, and a sweep over $K$ is the actual test.
-4. **The allocation trend is a crossover condition.** Pretraining buys $dq/dT$ everywhere, whereas RL buys $dq/dC$ only inside the band. Setting the two marginal returns equal derives the observed 5 to 28 percent RL fraction and predicts its asymptote from the thickness of the difficulty tail. For mid-training the same condition yields a stop rule: end domain adaptation when decision-weighted loss plateaus, not when total loss does.
-5. **Wrong-mode amplification is partly a credit artifact.** Teacher-forced replay assigns a failed trajectory's advantage to post-error tokens sitting in reference-line states, and it does so most heavily on exactly the hardest puzzles, where 60 percent of sampled actions at horizon 6 come after the first error. The claim predicts that strict termination or post-error masking reduces wrong-mode amplification on bins B3 to B5 at matched compute.
-
-These five claims replaced an earlier set of four hypotheses, each of which had been phrased as a delta against the paper's own frame: contrast mediation, support quality, replay credit, and phase-dependent interventions. All four survive here, redistributed. Mediation and support quality became claim 2, replay credit became claim 5, and phase dependence split across claims 1 and 4. Regrouping them this way is what lets each claim carry its own falsifying measurement, where the earlier set could only be evaluated against someone else's framing.
-
-The two domains play different roles. Chess is the exact instrument, since it ships released checkpoints, corpora, and curves, and its branching factor makes decision-weighted loss computable without approximation. Math is the transfer test and the only one of the two where the mid-training regime is realistic. Decision weighting needs a proxy there, either answer-span restriction or verifier-step entropy, and claim 2 predicts which proxy works: the one that tracks the exact chess version.
-
-## The analytical environment
-
-[`env.py`](env.py) constructs a tabular unique-path task with a fixed action count and an exactly initialized correct-action probability. One wrong action terminates the trajectory, and completing the path yields reward one.
-
-[`train.py`](train.py) applies a trajectory policy gradient with a within-prompt baseline, mean-centered by default or using GRPO's std-normalized advantages through `--advantage_normalization std`. It records exact policy probabilities beside the sampled group statistics, which keeps sampling error separate from the mechanism under study. Both estimators preserve the presence or absence of the GRPO task direction without importing clipping, KL penalties, or distributed rollout machinery, and Result 3 measures how the two differ.
+[`env.py`](env.py) implements a tabular unique-path task with branching factor $A$ and exact initial correct-action probability $p_0$. Any wrong move terminates the episode with reward 0; completing the full path gives reward 1. [`train.py`](train.py) trains with Adam and group-centered policy gradient (mean-centered by default, or GRPO std-normalized via `--advantage_normalization std`), logging exact policy probabilities beside sampled group statistics: terminal success, `pass@K`, exact and sampled mixed-group rates, depth-wise state reach, and expected trajectory length.
 
 ```bash
 python -m learnability_sandbox.train \
@@ -103,27 +85,11 @@ python -m learnability_sandbox.train \
   --output results/learnability_h3.csv
 ```
 
-The central measurements are terminal success, pass@$K$, predicted and sampled mixed-group rates, state reach probability by depth, and expected visited steps.
+### Chess puzzle instrument
 
-## The chess instrument
+[`chess_env.py`](chess_env.py) delegates UCI parsing, legality checks, and board transitions to `python-chess`, implementing both the paper's stated immediate-termination protocol (`strict_termination`) and the reply-replay behavior present in the released worker (`teacher_forced_reply_replay`). [`paper_chess.py`](paper_chess.py) calibrates controlled policies on the public [`chess-rl-data-balanced@022e7bbe`](https://huggingface.co/datasets/chess-pre-to-post/chess-rl-data-balanced/tree/022e7bbe9ff36b58299ec44f8da08f8324ef5330) dataset. That balanced dataset serves as an environment-topology panel and should not be conflated with the easy-skewed training mix used in the paper's own RL runs. The frozen released codebase is [`pavelslab-nyu/pre2post-chess@256e8b64`](https://github.com/pavelslab-nyu/pre2post-chess/tree/256e8b64d1c4b331e6d327c281169ce4959235c4).
 
-The paper studies how pretraining scale changes subsequent SFT and RL in a controlled chess pipeline. It reports that pretraining loss predicts post-RL performance and that the local RL slope grows with pretraining tokens. It also shows heterogeneous policy evolution, where RL amplifies already-preferred correct moves on easier states, surfaces some buried correct moves on harder states, and sometimes reinforces wrong modes instead.
-
-This sandbox uses that setup to ask a mechanistic question underneath the scaling relationship:
-
-> Does pretraining and SFT make RL effective by moving more tasks into the
-> reward-contrast region, and does that mediator explain when RL sharpens,
-> discovers, or amplifies the wrong mode?
-
-[`chess_env.py`](chess_env.py) implements both the strict puzzle interaction described in the paper and the teacher-forced reply behavior found in the released RL worker, delegating UCI parsing, legality, and board transitions to `python-chess`.
-
-[`paper_chess.py`](paper_chess.py) runs the controlled reward-availability experiment on the public [`chess-rl-data-balanced@022e7bbe`](https://huggingface.co/datasets/chess-pre-to-post/chess-rl-data-balanced/tree/022e7bbe9ff36b58299ec44f8da08f8324ef5330) dataset. This balanced set is an environment-topology panel, whereas the paper's own reported RL runs used a different, easy-skewed training distribution, so the two should not be compared as if they were the same population. The released source is frozen at [`pavelslab-nyu/pre2post-chess@256e8b64`](https://github.com/pavelslab-nyu/pre2post-chess/tree/256e8b64d1c4b331e6d327c281169ce4959235c4).
-
-The released puzzle contract is that `FEN` gives the position before the opponent's trigger move, `Moves[0]` is that trigger, `Moves[1::2]` are solver actions, `Moves[2::2]` are opponent replies, and `reward_model.ground_truth` holds the solver-action sequence. Every puzzle is validated when loaded, and reset applies the trigger move. Under `strict_termination`, a malformed, illegal, or incorrect solver action ends the trajectory with reward zero, while a correct action either applies the recorded opponent reply or completes the puzzle with reward one.
-
-The controlled policy chooses the target with probability $p$ whenever an alternative legal move exists, and forced states are always correct. The exponent that matters is therefore decision depth $D$ rather than raw solution horizon $H$.
-
-Throughout the results, `B1` to `B5` name the paper's difficulty bins, ordered from easiest to hardest.
+Each puzzle specifies a pre-trigger `FEN`, opponent trigger `Moves[0]`, solver actions `Moves[1::2]`, opponent replies `Moves[2::2]`, and solver sequence `reward_model.ground_truth`. Under `strict_termination`, any malformed, illegal, or wrong solver move ends the trajectory with reward 0. The controlled policy picks the target move with probability $p$ whenever at least two legal moves exist and always plays forced moves correctly, so the governing exponent is decision depth $D$ rather than raw solution horizon $H$.
 
 ```bash
 python -m learnability_sandbox.paper_chess \
@@ -135,14 +101,16 @@ python -m learnability_sandbox.paper_chess \
   --output_path results/paper_chess_protocol_ablation_p06_k8.csv
 ```
 
-## Result 1: the puzzle topology preserves the analytical boundary
+## Empirical results
 
-All 53,225 public puzzles satisfy the move-line and terminal-reward contract. They contain 133,737 solver states across horizons one through six, of which 469 states have only one legal action.
+The seven results below move step by step from calibrating the analytical boundary on real puzzle topology, through the drift law and latent-reasoning instrument tests, to observational tests on the paper's released RL and SFT sweeps.
 
-The table compares exact predictions against empirical means across three seeds at $p = 0.6$ and $K=8$.
+### Result 1: Puzzle topology preserves the analytical boundary
+
+Every one of the 53,225 public puzzles satisfies the alternating move-line and terminal-reward contract, spanning 133,737 solver states across horizons 1 through 6. Only 469 states have a single forced legal move. Comparing exact predictions against three-seed empirical means at $p = 0.6$ and $K = 8$:
 
 | Horizon | Puzzles | Mean $D$ | Exact reward | Sampled reward | Exact mixed | Sampled mixed |
-|---:|---:|---:|---:|---:|---:|---:|
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 1 | 5,495 | 1.000 | 0.6000 | 0.5996 | 0.9825 | 0.9821 |
 | 2 | 23,226 | 2.000 | 0.3600 | 0.3609 | 0.9716 | 0.9724 |
 | 3 | 18,314 | 2.986 | 0.2181 | 0.2180 | 0.8589 | 0.8587 |
@@ -150,40 +118,26 @@ The table compares exact predictions against empirical means across three seeds 
 | 5 | 1,324 | 4.952 | 0.0805 | 0.0802 | 0.4860 | 0.4829 |
 | 6 | 382 | 5.953 | 0.0482 | 0.0501 | 0.3253 | 0.3360 |
 
-The analytical law survives contact with the real puzzle topology, and forced moves alter the exponent only rarely, which is why mean $D$ tracks the horizon so closely. At horizon six, a policy that is 60 percent correct at each uncertain decision succeeds on roughly 5 percent of trajectories, and about two thirds of its eight-sample groups carry no task direction at all.
+Forced moves are rare enough that mean $D$ tracks horizon $H$ tightly, and the analytical law holds directly on real chess puzzles. At horizon 6, a policy that is 60% accurate on every decision completes only about 5% of trajectories and leaves roughly two-thirds of its $K=8$ groups without any task direction. This is the first bridge to the pretraining-to-RL scaling law: small improvements in per-decision competence compound multiplicatively across depth, shifting the fraction of contrastive groups nonlinearly rather than proportionally.
 
-This is the first bridge to the paper's pretraining-to-RL result. A stronger initial policy compounds through the trajectory, so it changes the supply of contrastive groups nonlinearly rather than proportionally. Aggregate pass@1 hides that mechanism completely, because what determines how many prompts can contribute to an online update is the task-level distribution of success probability.
+### Result 2: Reward availability and causal credit are distinct
 
-## Result 2: reward availability and causal credit are distinct
+Although the paper describes immediate termination after a wrong move, the released [`fsdp_workers.py`](https://github.com/pavelslab-nyu/pre2post-chess/blob/256e8b64d1c4b331e6d327c281169ce4959235c4/rl/verl/workers/fsdp_workers.py) pops the next recorded opponent reply whenever the model emits `<call_env>`, and [`reward_function_multiturn.py`](https://github.com/pavelslab-nyu/pre2post-chess/blob/256e8b64d1c4b331e6d327c281169ce4959235c4/rl/verl/reward_function_multiturn.py) checks the complete solver sequence only afterward (`teacher_forced_reply_replay`).
 
-The paper describes immediate termination after an incorrect move. The released [`fsdp_workers.py`](https://github.com/pavelslab-nyu/pre2post-chess/blob/256e8b64d1c4b331e6d327c281169ce4959235c4/rl/verl/workers/fsdp_workers.py) instead consumes the next recorded opponent reply whenever the model calls the environment, and the released [`reward_function_multiturn.py`](https://github.com/pavelslab-nyu/pre2post-chess/blob/256e8b64d1c4b331e6d327c281169ce4959235c4/rl/verl/reward_function_multiturn.py) checks the complete solver sequence only afterward. The corresponding adapter here is named `teacher_forced_reply_replay`.
-
-For a fixed action plan with per-step correctness probabilities $p_t$, both protocols award one exactly when every solver action is correct:
+For any fixed action plan with per-step correctness probabilities $p_t$, both protocols award 1 iff every move is correct ($q = \prod_t p_t$), leaving terminal rewards and mixed-group rates identical. Their trajectory distributions diverge cleanly: strict termination stops at the first error with expected length
 
 ```math
-q = \prod_t p_t
+L_{\text{strict}} = \sum_{t=1}^{H} \prod_{j < t} p_j
 ```
 
-The two therefore share a terminal reward and a mixed-group probability. What they do not share is a trajectory distribution. Strict termination reaches step $t$ only when the earlier prefix was correct, which gives an expected length of
-
-```math
-L_{\text{strict}} = \sum_t \prod_{j\lt t} p_j
-```
-
-Reply replay always collects $H$ solver actions, so the entire difference between the protocols consists of actions sampled after the first error, at a point where terminal success is already impossible:
-
-```math
-L_{\text{replay}} - L_{\text{strict}} = H - L_{\text{strict}}
-```
-
-To measure that difference without confounding it with policy noise, `paper_chess.py` samples one complete $K$ by $H$ action plan per puzzle and supplies the same plan to both environments. Policy randomness is paired, so what remains is the transition protocol alone.
+whereas reply replay always collects all $H$ solver moves, appending $H - L_{\text{strict}}$ post-error actions after success has already become impossible. Supplying the exact same sampled $K \times H$ action plans to both environments eliminates policy-sampling variance and isolates the transition protocol alone:
 
 ![Stacked bars showing strict trajectory length and additional post-error actions under teacher-forced reply replay across puzzle horizons one through six.](figures/teacher_forced_reply_ablation.png)
 
-*Reply replay preserves the full horizon by adding actions after strict termination would have ended the trajectory. Percentages denote the fraction of replay actions generated after the first error.*
+*Reply replay preserves the full horizon by adding actions after strict termination would have ended the trajectory. Percentages show the share of replay actions generated after the first error.*
 
 | Horizon | Strict actions | Replay actions | Replay post-error actions |
-|---:|---:|---:|---:|
+| ---: | ---: | ---: | ---: |
 | 1 | 1.0000 | 1.0000 | 0.0000 |
 | 2 | 1.6000 | 2.0000 | 0.4000 |
 | 3 | 1.9628 | 3.0000 | 1.0372 |
@@ -192,179 +146,149 @@ To measure that difference without confounding it with policy noise, `paper_ches
 | 6 | 2.3925 | 6.0000 | 3.6075 |
 | All puzzles | 1.7354 | 2.5127 | 0.7773 |
 
-Terminal reward and mixed-group rate match exactly in every paired seed-by-horizon aggregate, as the algebra says they must. Across the dataset, replay increases sampled solver actions by 44.8 percent, and 30.9 percent of its solver actions occur after the first error. At horizon six that fraction reaches 60.1 percent.
+Terminal rewards and mixed-group rates agree identically in every paired seed-by-horizon aggregate. Across all puzzles, replay adds 44.8% more solver actions, with 30.9% of replay actions generated after the first error and 60.1% at horizon 6. Because the released worker masks injected opponent replies while keeping subsequent model tokens active in the loss, failed trajectories assign sequence-level negative advantages to moves chosen after failure was already sealed, conditioned on a context that combines a model mistake with a reply from the incompatible reference line. Reward availability is preserved identically while the causal meaning of the update is altered.
 
-The consequence depends on what the policy mask covers. The released worker masks injected environment replies while retaining later model tokens, so replay assigns a failed trajectory's sequence-level advantage to actions generated after failure was already inevitable, under a context that combines a model error with a reply drawn from the now-incompatible reference line. Reward availability is preserved exactly, while the support and causal meaning of the update are not. This controlled result establishes how much extra sampling there is and where it sits, which leaves its effect on learning as the next causal question.
+### Result 3: The $q^2$ drift law behind the reservoir
 
-## Result 3: the drift law behind the reservoir
-
-The reservoir picture rests on one local law: under group-centered credit, the expected drift of a task's success probability goes as $q^2$ when $q$ is small. The cleanest way to see why is to write the expected improvement from one SGD step on an unbiased estimator of $q$, which is proportional to the squared gradient norm,
+The reservoir picture rests on one local law: under group-centered credit, the expected drift of a task's success probability scales as $q^2$ at small $q$. For one plain-SGD step on our tabular softmax policy with $A$ actions and uniform wrong-action probabilities $(1 - p)/(A - 1)$ at each of $D$ decisions:
 
 ```math
-\begin{aligned}
-\mathbb{E}[\Delta q] \ \propto\ \lVert \nabla_{\theta} q \rVert^2
-&= q^2\, \lVert \nabla_{\theta} \log q \rVert^2 \\
-&= q^2\, D (1 - p)^2 \qquad \text{(homogeneous task)}
-\end{aligned}
+\mathbb{E}[\Delta q] \propto \lVert \nabla_\theta q \rVert^2 = q^2 \lVert \nabla_\theta \log q \rVert^2 = \frac{A}{A - 1}\, q^2\, D (1 - p)^2
 ```
 
-Both factors of $q$ come from the same place under the mean baseline. Since $q$ is a product of per-decision probabilities, differentiating it pulls $q$ out front, giving $\nabla q = q \nabla \log q$, and the drift is quadratic in that gradient, so the single factor gets squared. The same identity leaves $\lVert \nabla \log q \rVert^2$ behind as the prefactor, which is $D(1-p)^2$ for the homogeneous task and reads the way one would expect: deeper tasks have more decisions to fix, and a policy far from certainty has more room to move at each one.
+At fixed branching factor $A$ ($A = 4$ here), the drift scales as $q^2 D (1 - p)^2$. Under mean-centered advantages, differentiating $q$ pulls out one factor of $q$, and squaring the gradient squares it. Under std-normalized advantages, rescaling lifts mixed-group advantages from $O(q)$ to $O(1)$ while mixed groups arrive only at rate $Kq$, restoring the second factor of $q$. Both estimators therefore share the $q^2$ exponent and differ in speed by roughly $\sqrt{K}$ in the cold limit (specifically $\sqrt{K / (1 - 1/K)}$ when mixed groups contain a single success).
 
-Std normalization reaches the same exponent from two genuinely separate sources. Rescaling makes every mixed group contribute an advantage of order one rather than order $q$, which removes one factor, but mixed groups only arrive at rate $Kq$, which puts it straight back. The two estimators therefore share the exponent and differ only in the rate constant, by roughly $\sqrt{K}$. [`analytical_drift.py`](analytical_drift.py) measures this by direct simulation with per-prompt SGD, so what appears is the estimator's own expectation rather than an adaptive-optimizer artifact.
+[`analytical_drift.py`](analytical_drift.py) tests these predictions directly with plain per-prompt SGD (rather than Adam as in `train.py`) so the measured slope reflects the estimator's own expectation free of adaptive step-size rescaling. Normalizing out the $D(1 - p_0)^2$ prefactor before regressing on $q_0$:
 
 | Measurement | Prediction | Measured |
-|---|---|---|
-| $\log dq/dt$ against $\log q_0$ slope, mean baseline | 2 | 1.94 / 1.96 / 1.95 (K=4/8/16) |
-| same, std normalization | about 2 | 1.87 / 1.87 / 1.79 |
-| std/mean drift ratio at fixed task | grows as $\sqrt{K}$ | 2.4 / 2.7 / 3.2 (K=4/8/16) |
-| conversion-time ratio per halving of $q_0$, cold end | 2 | 1.91 to 1.92 (mean), 1.85 to 1.89 (std) |
+| --- | --- | --- |
+| $\log(\dot{q} / (D(1-p_0)^2))$ vs $\log q_0$ slope, mean baseline | 2 | 1.94 / 1.96 / 1.95 (K=4/8/16) |
+| Same, std normalization | ~2 | 1.87 / 1.87 / 1.79 |
+| std / mean drift ratio at fixed task | grows as $\sqrt{K}$ | 2.4 / 2.7 / 3.2 (K=4/8/16) |
+| Conversion-time ratio per halving of $q_0$ (cold end) | 2 | 1.91–1.92 (mean), 1.85–1.89 (std) |
 
-The conversion-time row is the drift law integrated. Solving $dq/dt = c\,q^2$ gives a time to reach any fixed target proportional to $1/q_0$, so halving a task's initial success probability should exactly double the compute needed to convert it, which is what the last row measures.
-
-That doubling is what produces claim 1. The equal-weight mixture over depths 1 to 8 sweeps the predicted log-linear window: conversion times spaced geometrically in $q_0$ yield reward approximately linear in $\log$ steps, holding until the deepest tasks deplete. Warm starts convert faster than the asymptote, with a pooled power-law exponent of 0.8 rather than 1, which comes from the $D(1-p)^2$ prefactor together with proximity to the band rather than from any violation of the cold-end law.
+Integrating $dq/dt = c\,q^2$ yields a conversion time proportional to $1/q_0$, so halving $q_0$ doubles the steps needed to cross success 0.5. Across an equal-weight mixture of depths 1 through 8, those geometrically spaced conversion times sweep out the log-linear reward curve of Claim 1 until the deepest tasks exhaust. Warm starts convert faster than the cold asymptote (pooled power-law exponent 0.8 instead of 1.0) because of the $D(1-p)^2$ prefactor and proximity to the band. Practically, this shows that advantage normalization shifts the rate constant without altering the band geometry or log-linear form; the observable signature separating estimators is the $K$-dependence of the slope.
 
 ![Three panels: early drift against initial success probability with slope-2 reference, conversion time against inverse initial success probability for both advantage estimators, and the depth-mixture success curve against log training step showing the log-linear window.](figures/analytical_drift.png)
-
-The practical consequence is that advantage normalization moves the rate constant but leaves the band structure and the curve shape alone. The paper's log-linear form is robust to the estimator variant, and what discriminates estimators is instead the $K$-dependence of the slope, which the group-size sweep can measure directly.
 
 ```bash
 python -m learnability_sandbox.analytical_drift
 ```
 
-## Result 4: latent reasoning breaks the teacher-forced instrument on the RL axis
+### Result 4: Latent reasoning breaks teacher-forced $\hat{q}$ on the RL grammar
 
-Under the multi-turn protocol the opponent replies are injected rather than generated, so the teacher-forced probability of the solver line, $\exp(-\texttt{line\_nll})$, emitted per puzzle by `coordinate_eval`, would equal the task success probability $q$ exactly if the policy emitted moves directly. Pretraining checkpoints do emit moves directly. The SFT and RL rollout grammar does not: the model generates a latent think block, around 700 tokens at horizon 1, before each move, so sampled success marginalizes over think paths while the teacher-forced quantity does not. What $\exp(-\texttt{line\_nll})$ measures on that grammar is the direct-move mode's share of probability, the model's answer with the reasoning suppressed. Call it the teacher-forced $\hat{q}$, as distinct from the sampled $\hat{q}$ obtained by actually rolling out.
+Because opponent replies are injected rather than generated, the teacher-forced line probability $\hat{q}_{\text{TF}} = \exp(-\texttt{line\_nll})$ from [`coordinate_eval.py`](coordinate_eval.py) equals exact task success $q$ whenever a model emits moves directly. On 81-token pretrained checkpoints, `coordinate_eval.py` strips `<T>` from the prompt so the model scores the move sequence immediately, making $\hat{q}_{\text{TF}}$ exact by construction. On 85-token SFT and RL checkpoints, however, the prompt ends in `<T>` and rollouts generate a latent think block (around 700 tokens at horizon 1) before closing `</T>` and outputting a move. Scoring solver moves immediately after `<T>` therefore suppresses thinking altogether and measures only the direct-move ("reflex") probability, whereas sampled rollouts marginalize over reasoning paths.
 
-Joining the step-1000 RL checkpoint's teacher-forced $\hat{q}$ against its own n=16 rollouts on the reconstructed B1 to B4 panel ([`qhat_validation.py`](qhat_validation.py), 1,160 puzzles):
+Joining teacher-forced $\hat{q}$ against $n=16$ rollouts of the released step-1000 RL checkpoint on 1,160 reconstructed `B1`–`B4` puzzles ([`qhat_validation.py`](qhat_validation.py)):
 
-| | teacher-forced $\hat{q}$ | rollout success | Spearman | above 99.9% binomial envelope |
-|---|---:|---:|---:|---:|
-| all | 0.020 | 0.208 | 0.57 | 35.9% |
-| B1 | 0.040 | 0.425 | 0.56 | 64.3% |
-| B4 | 0.008 | 0.035 | 0.28 | 10.1% |
+| Subset | Teacher-forced $\hat{q}$ | Rollout success | Spearman | Above 99.9% binomial envelope |
+| --- | ---: | ---: | ---: | ---: |
+| All (`B1`–`B4`) | 0.020 | 0.208 | 0.57 | 35.9% |
+| `B1` | 0.040 | 0.425 | 0.56 | 64.3% |
+| `B4` | 0.008 | 0.035 | 0.28 | 10.1% |
 
-No puzzle falls significantly below the envelope, so the gap is one-directional: thinking only ever helps. A ten-fold lift from thinking, with rank correlation decaying on the harder bins, means the think block is carrying real computation even in a 20-million-parameter chess model, and the extreme cases make the point sharply, since puzzles whose teacher-forced $\hat{q}$ sits near $10^{-7}$ reach 60 percent sampled success.
+Zero puzzles fall significantly below the binomial envelope: thinking acts strictly in one direction, lifting mean success ten-fold (0.020 to 0.208) even in a 20M-parameter model. Extreme puzzles with reflex $\hat{q} \approx 10^{-7}$ achieve 60% sampled success, and rank correlation drops to 0.28 on `B4`.
 
-![Scatter of empirical rollout success against teacher-forced success probability with the binomial envelope, and the decile calibration curve sitting an order of magnitude above the diagonal.](figures/qhat_validation_rl20m_a0400_step1000.png)
+![Scatter of empirical rollout success against teacher-forced success probability with the binomial envelope, and the decile calibration curve an order of magnitude above the diagonal.](figures/qhat_validation_rl20m_a0400_step1000.png)
 
-This is the sharpest version of the caveat attached to claim 2, and it works in the sandbox's favor rather than against it. Chess-SFT turns out to be structurally isomorphic to math, in that both pair latent reasoning with a verifiable terminal answer, while chess-pretrain remains the exact regime where teacher forcing is a faithful instrument. The math-proxy question can therefore be rehearsed entirely inside chess, against ground truth, before anything is committed to the math setting.
+This caveat strengthens the experimental design rather than undermining it. Chess pretraining stays the exact direct-move regime where teacher forcing equals $q$, while chess SFT and RL share the exact latent-reasoning structure of math. We can therefore test cheap surrogate coordinates against sampled $\hat{q}$ inside chess before committing to the math transfer.
 
-## Result 5: teacher-forced coordinates invert across the format boundary
+### Result 5: Teacher-forced coordinates invert across the format boundary
 
-The instruments corrected my own reading of the released artifacts. The `20m_C_6p5e18_alpha0.400/final` checkpoint ships the 81-token pretraining vocabulary, which makes it the pretrained base and not an SFT model, and the paper turns out to have released no standalone SFT checkpoints at all. The nearest post-SFT artifacts are RL step 50 in the verl runs and step 20 in the miles runs. The series measured below therefore runs from base to RL steps, with the SFT stage folded invisibly into the first hop ([`transfer_shells.py`](transfer_shells.py), full B1 to B5 panel). Shells are fixed at the base checkpoint's exact $\hat{q}$, which the pretrain format permits because it has no think block, leaving the teacher-forced instrument exact there by construction.
+Inspecting the released `20m_C_6p5e18_alpha0.400/final` checkpoint shows it carries the 81-token pretraining vocabulary: it is the pretrained base, and no standalone SFT checkpoints were released (the earliest post-SFT artifacts are RL step 50 in verl runs and step 20 in miles runs). Anchoring shells (`saturated` $\ge 0.9$, `band` $[0.05, 0.9)$, `cold` $[10^{-3}, 0.05)$, `deep_cold` $< 10^{-3}$) to the exact pretrained base $\hat{q}$ across the full `B1`–`B5` panel ([`transfer_shells.py`](transfer_shells.py)):
 
-| coordinate | pretrain base | RL 50 | RL 1000 | RL 5000 |
-|---|---:|---:|---:|---:|
-| total CE | 0.476 | 1.045 | 1.028 | 1.115 |
-| decision CE | 1.76 | 3.22 | 3.25 | 3.94 |
-| mean teacher-forced $\hat{q}$ | 0.099 | 0.010 | 0.016 | 0.012 |
-| contrast mass at K=8 | 0.306 | 0.066 | 0.091 | 0.070 |
+| Coordinate | Pretrain base | RL 50 | RL 1000 | RL 5000 |
+| --- | ---: | ---: | ---: | ---: |
+| Total CE | 0.476 | 1.045 | 1.028 | 1.115 |
+| Decision CE | 1.76 | 3.22 | 3.25 | 3.94 |
+| Mean teacher-forced $\hat{q}$ | 0.099 | 0.010 | 0.016 | 0.012 |
+| Contrast mass ($K=8$) | 0.306 | 0.066 | 0.091 | 0.070 |
 
-There are two boundaries here and they behave differently. Crossing the format boundary, from base to step 50, spans SFT plus fifty RL steps and collapses teacher-forced $\hat{q}$ by an order of magnitude in every shell. That collapse is not a competence change: the think gate now sits in front of every move, so the teacher-forced line is measuring format preference. Within RL the coordinates then move non-monotonically. Teacher-forced $\hat{q}$ recovers slightly by step 1000 while published pass@1 rises, after which decision CE degrades sharply from 3.25 to 3.94 by step 5000, the late-RL drain on the reference line. Median teacher-forced $\hat{q}$ ends between 1.5 and 1.9 decades below the base in every shell, including the 528-puzzle band shell whose exact base contrast mass was 0.72.
+Two distinct regimes appear across this series. Crossing the format boundary from pretrain base to RL step 50 (which spans SFT plus 50 RL steps) collapses teacher-forced $\hat{q}$ by an order of magnitude in every shell, not because competence fell, but because the policy now prefers entering a think block after `<T>` instead of emitting a direct move. Inside RL, teacher-forced coordinates then move non-monotonically: $\hat{q}_{\text{TF}}$ ticks up slightly at step 1000 while published `pass@1` climbs, after which late RL drains the direct reference line and drives decision CE from 3.25 to 3.94 by step 5000. Median teacher-forced $\hat{q}$ finishes 1.5 to 1.9 decades below the base in every shell, including the 528-puzzle band shell whose exact base contrast mass was 0.72.
 
 ![Shell medians of teacher-forced q_hat across the base-to-RL series, all falling across the format boundary, beside the per-checkpoint reservoir histograms shifting left with a growing deep tail.](figures/transfer_shells_rl20m_a0400.png)
 
-Two readings sit close together here, and they answer different questions. What the table measures is the evolution of the direct-move distribution, which is not task success, so the diagonal-approximation test, meaning whether RL moves tasks it never sampled a success on, still needs sampled $\hat{q}$ at several RL steps. As a verdict on the instrument, though, the result is decisive. Checkpoint coordinates are exact on the pretrain format, become format-dominated the moment the think grammar appears, and move non-monotonically under RL. Any coordinate regression that mixes formats through teacher-forced loss is therefore regressing on quantities that move in opposite directions, and off the pretrain axis the coordinates have to be computed on sampled trajectories instead.
+Because these numbers track the direct-move distribution rather than sampled success, they do not yet test the diagonal approximation (whether RL lifts tasks it never solved inside a group); that requires sampled $\hat{q}$ across multiple RL steps. As an audit of the coordinate instrument, however, the conclusion is sharp: regressing across pretraining and thinking checkpoints with teacher-forced loss mixes quantities moving in opposite directions. Off the pretraining format, coordinates must be computed on sampled rollouts or separated by a gate-and-aim decomposition that splits first-token think-vs-move probability from move identity. Recovering exact SFT step 0 requires training an SFT checkpoint locally from the released `sft_v1_200m_90k` corpus.
 
-The immediate refinement is a gate-and-aim decomposition of each move span, where the first-token NLL separates the think-or-move gate from move identity, and the same forward pass can emit it. Recovering the missing SFT step-0 means training an SFT model here from the released `sft_v1_200m_90k` corpus, which the decoupling fork needs built regardless.
+### Result 6: `pass@k` stagnation above $K$ and tail depletion in released RL curves
 
-## Result 6: pass@k stagnation above the training group size, in the paper's own curves
+Because $\mathrm{pass@}k = 1 - \mathbb{E}[(1 - q)^k]$ is a moment transform of the task-level $q$ histogram, the published `pass@k` curves ($k \in \{1, 4, 8, 16\}$) in `rl_curve_points.csv` already provide a model-free window onto reservoir dynamics. [`released_curve_analysis.py`](released_curve_analysis.py) examines all 14 released RL runs spanning 20m to 680m parameters and $\alpha \in [0.05, 1.0]$, every one trained at $K=8$.
 
-pass@k is a moment transform of the task-level success distribution, $\mathrm{pass@}k = 1 - \mathbb{E}[(1-q)^k]$, so the published pass@k columns in the released run grid already carry a coarse image of the $q$ histogram evolving, with no model evaluation required to read it. [`released_curve_analysis.py`](released_curve_analysis.py) reads all 14 released RL runs, spanning 20m to 680m parameters and $\alpha$ from 0.05 to 1.0, every one of them trained at K=8, from `rl_curve_points.csv`. It measures three things.
+The gain profile confirms Claim 3 observationally across the full run grid. From first to last evaluation step, `pass@1` improves by +0.02 to +0.09, yet the median ratio of `pass@16` gain to `pass@1` gain is -0.05. Under conservative unpaired binomial SEs on the fixed panel, 13 of 14 runs show no significant gain at $k=16$. The sole run clearing two SEs is precisely the exception the theory predicts: the weakest-pretrained 200m checkpoint ($\alpha = 0.05$, gain +0.026), whose success distribution lies low enough that the $K=8$ contrastive band still overlaps the region where `pass@16` has sensitivity.
 
-The first is the gain profile. From first to last eval step, pass@1 gains run from +0.02 to +0.09 across runs, while the median pass@16 to pass@1 gain ratio is -0.05, meaning pass@16 simply does not improve. Only one run clears two conservative unpaired standard errors at k=16, and it is precisely the exception the theory predicts: the weakest-pretrained 200m run, at $\alpha = 0.05$, with a gain of +0.026, whose success distribution sits low enough that the K=8 band still overlaps the region pass@16 is sensitive to. Band conversion shows up at k=16 exactly when the band has not yet outrun it.
+Tail-difference depletion tightens the picture further. The model-free difference $\mathrm{pass@}16 - \mathrm{pass@}8$ isolates mass roughly half a decade below the $K=8$ band, and it declines in all 14 of 14 runs across every model scale. Diagonal conversion drains this slice from its upper edge while only broad off-diagonal generalization could refill it from below; net depletion everywhere bounds off-diagonal transfer strictly below diagonal drain through step 1000. Inverting the four `pass@k` moments via constrained non-negative least squares onto five fixed atoms (`frozen` 0.0, `deep_cold` 0.002, `cold` 0.05, `band` 0.3, `saturated` 0.95) visualizes the same reservoir sweep on 20m ($\alpha = 0.4$): saturated mass climbs, the cold shell drains, deep-cold mass remains frozen, and the contrastive band holds a quasi-steady level as cold inflow balances conversion.
 
-The second is tail-difference depletion. The quantity $\mathrm{pass@}16 - \mathrm{pass@}8$ isolates mass in the half-decade below the band, and it declines in 14 of 14 runs. Diagonal conversion drains that region from its upper edge, and the only thing that could refill it is deep-cold tasks rising through off-diagonal generalization. Net depletion everywhere therefore means transfer nowhere dominates drain, at any of the four model scales. This is the observational form of the diagonal-approximation test, and it bounds the correction term the reservoir theory omits.
+![Three panels: pass@k gain against k for every released run collapsing to zero at k=16, the pass@16 minus pass@8 tail mass declining across training in all runs, and deconvolved shell masses for the 20m alpha = 0.4 run showing saturated mass rising while cold mass drains.](figures/released_curve_claim3.png)
 
-The third is shell deconvolution. Constrained non-negative least squares on five fixed atoms inverts the four available moments into shell masses per eval step. The 20m $\alpha = 0.4$ run shows the structure the reservoir picture predicts: saturated mass rises, the cold shell drains, deep-cold mass stays frozen, and the band itself holds a quasi-steady level as inflow from the cold edge balances outgoing conversion. That is the steady-state reservoir sweep of claim 1, read off published aggregates.
-
-![Three panels: pass@k gain against k for every released run collapsing to zero at k=16, the pass@16 minus pass@8 tail mass declining across training in all runs, and deconvolved shell masses for the 20m $\alpha = 0.4$ run showing saturated mass rising while cold mass drains.](figures/released_curve_claim3.png)
-
-Two limits bound what this can settle. The released curves stop at step 1000, so the reservoir depletion past the published window, which claim 1 predicts as curvature, still needs the local step-5000 checkpoints. Four moments also cannot localize a histogram finely, so the shell reading is coarse by construction, and the gain profile carries the primary evidence.
+Two boundaries limit what published aggregates can settle: the released curves stop at step 1000 before Claim 1's late reservoir depletion bends the curve, and four moments can only resolve coarse shells, leaving the model-free gain and tail-difference profiles as the primary evidence.
 
 ```bash
 python -m learnability_sandbox.released_curve_analysis
 ```
 
-## Result 7: the released SFT sweep is a mid-training dose-response experiment
+### Result 7: SFT dose-response and the thinking format effect
 
-The released `all_sft_models.csv` grid turns out to contain the closest existing off-manifold axis to the headline question. Eight pretrained bases carry SFT models at two SFT compute fractions each, nineteen bases carry both `thinking` and `nonthinking` SFT variants at matched dose, and all of them come with published pass@k. [`sft_dose_analysis.py`](sft_dose_analysis.py) applies the Result 6 deconvolution to that grid.
+The released `all_sft_models.csv` grid gives an existing off-manifold axis close to our mid-training question: 8 pretrained bases carry SFT models at two SFT compute fractions each, and 19 bases carry matched `thinking` and `nonthinking` SFT variants at identical dose. [`sft_dose_analysis.py`](sft_dose_analysis.py) applies the Result 6 deconvolution and model-free tail moments across this sweep.
 
-The dose-response comes out in two parts that point in opposite directions. Contrast mass at K=8 rises with SFT dose in 8 of 8 bases, with a median gain of +0.18, so over the released dose range adaptation is still lifting cold mass into the band. The sub-band tail, $\mathrm{pass@}16 - \mathrm{pass@}8$, which needs no model at all, shows the predicted turnover: it grows with dose in all four 50m bases, which received small doses and are weaker models, and shrinks with dose in three of four 200m bases, which received larger doses and are stronger, with the loss growing monotonically in pretraining allocation from -0.008 at $\alpha = 0.2$ to -0.021 at $\alpha = 1.0$. Adaptation fills the near-band reservoir first and then begins draining it. That non-monotone dose-response is the thing a mid-training stop rule exists to catch, and it is visible in released aggregates.
+Along the SFT dose axis, two effects pull in opposite directions. Deconvolved $K=8$ contrast mass rises with SFT dose in all 8 of 8 bases (median gain +0.18), showing that adaptation continues lifting cold tasks into the contrastive band across the released dose range. Yet the model-free sub-band tail $\mathrm{pass@}16 - \mathrm{pass@}8$ exhibits the predicted non-monotone turnover: it grows with dose in all four 50m bases (weaker models at smaller doses) and *shrinks* in 3 of 4 200m bases (stronger models at larger doses), with the loss deepening monotonically in pretraining allocation from -0.008 at $\alpha = 0.2$ to -0.021 at $\alpha = 1.0$. Domain adaptation fills the near-band reservoir first and then begins draining it, producing exactly the inversion a mid-training stopping rule must catch.
 
-The format contribution is the cleaner of the two findings. Comparing thinking against nonthinking at matched base and dose, the pass@1 gap straddles zero, with a median of +0.007 and a negative value for every weakest-$\alpha$ base, while the sub-band tail gap is positive in 18 of 19 pairs with a median of +0.034. At the SFT stage, then, the think format buys very little immediate accuracy. What it buys instead is tail thickness, mass in exactly the region that RL at K=8 consumes next. The think format is a reservoir-shaping intervention, supplying RL fuel rather than SFT performance. The gap is largest for the thin-SFT high-compute 200m pair, at +0.07 to +0.09 pass@1, which is the most mid-training-like corner of the grid, and it is negative only for the weakest 200m base.
+Comparing `thinking` against `nonthinking` at matched base and dose isolates an equally clean format effect. On `pass@1`, the gap straddles zero (median +0.007, negative on every weakest-$\alpha$ base), whereas on the sub-band tail $\mathrm{pass@}16 - \mathrm{pass@}8$ it is positive in 18 of 19 pairs (median +0.034; the single negative pair is the weakest 200m base). At the SFT stage, then, the thinking format buys little immediate accuracy; its primary contribution is thickening the sub-band tail that $K=8$ RL consumes next. The largest `pass@1` gain (+0.07 to +0.09) occurs on the thin-SFT, high-compute 200m pair, the corner closest to realistic mid-training.
 
 ![Three panels: deconvolved contrast mass rising with SFT dose in every base, the model-free sub-band tail rising for 50m bases and falling for 200m bases, and the thinking-versus-nonthinking scatter with nearly all pairs above zero on the tail axis while straddling zero on pass@1.](figures/sft_dose_response.png)
 
-Three things limit how far this reads. Two doses per base give direction without curvature. Dose ranges also differ by model size, which makes the turnover a dose-by-strength interaction read across bases, and a within-base reversal would be the stronger evidence. The deconvolution is coarse besides, which is why the model-free tail moment carries the finding here and the shell masses only corroborate it.
-
-The nonthinking checkpoints matter beyond this comparison. They emit moves directly, which makes the teacher-forced instrument exact on them, and that makes them the end-to-end certification target for the whole coordinate chain against published pass@k.
+Three limits qualify how far this grid reads: two doses per base give direction without curvature, dose ranges vary across model sizes (coupling dose with base strength rather than isolating a within-base reversal), and four-moment deconvolution stays coarse. Because `nonthinking` SFT checkpoints emit moves directly without `<T>` reasoning blocks, they also provide an ideal rollout-free target for certifying the teacher-forced coordinate chain end to end against published `pass@k`.
 
 ```bash
 python -m learnability_sandbox.sft_dose_analysis
 ```
 
-## Where the claims stand
+## Status of claims and open experiments
 
-Claim 1's local law is now measured, in Result 3: drift slope 2 in $q_0$ for both advantage estimators, rate constants ordered by $\sqrt{K}$, cold-end conversion time doubling per halving of $q_0$, and the log-linear mixture window appearing where predicted. The derivation can therefore drop the $p^D$ toy form and state the reservoir on the measured $\hat{q}$ histogram directly, where the reward curve is log-linear exactly where the histogram is flat per decade.
+| Claim | Established by Results 1–7 | Open test |
+| --- | --- | --- |
+| 1. Log-linear window | Drift slope 2, $\sqrt{K}$ scaling, $1/q_0$ conversion doubling, and log-linear mixture verified analytically (Result 3); steady-state sweep visible in released curves (Result 6). | Evaluate local step-5000 checkpoints for predicted sub-log-linear bending past step 1000. |
+| 2. Decision-weighted coordinate | Teacher-forced $\hat{q}$ is exact on direct-move formats but breaks across the think boundary (Results 4–5); on-manifold 50m ($n=5$) coordinates are collinear ($r \approx -0.91$). | Calibrate near-SFT checkpoints, pre-register branch ratios, run the chess decoupling fork, and test math proxies. |
+| 3. `pass@k` stagnation above $K$ | Confirmed observationally at $K=8$ (13/14 runs flat at `pass@16`, tail drains in 14/14, Result 6). | Causal GRPO sweep over $K \in \{4, 8, 32\}$ at matched compute. |
+| 4. Allocation crossover & stop rule | Released SFT sweep shows non-monotone tail turnover with dose and tail-thickening from thinking format (Result 7). | Within-base mid-training dose curve and crossing check on the decoupling fork. |
+| 5. Replay credit artifact | Replay adds 44.8% solver actions and 60.1% post-error tokens at horizon 6 while leaving terminal reward unchanged (Result 2). | RL training ablation: strict termination vs reply replay vs post-error masking on `B3`–`B5`. |
 
-Claim 2 acquired an estimator clause from Results 4 and 5. On the SFT and RL vocabulary, the teacher-forced reference line measures the direct-move mode, which RL drains while sampled success rises, so off-manifold coordinates have to be stated on sampled trajectories or on a validated cheap surrogate. Which surrogate tracks sampled $\hat{q}$ is now an internal chess question, and it rehearses the math proxy question exactly.
+Ordered sequence of open experiments, structured so theory and instrument calibration gate the heavier training runs:
 
-Claim 3 is observationally confirmed at K=8 on the full released run grid, in Result 6. pass@16 gains vanish within noise in 13 of 14 runs, the exception being the weakest-pretrained model, where the band still overlaps the region pass@16 is sensitive to. The tail-difference depletion in every run additionally bounds off-diagonal transfer below diagonal drain at all four model scales. The group-size sweep remains the causal test.
-
-Claim 4's mid-training reading has its first off-manifold evidence, in Result 7. On the released SFT-dose axis, adaptation lifts contrast mass everywhere while the sub-band tail turns from growing to draining as dose and base strength rise, which is the non-monotonicity the stop rule exists to catch. The think format's measured contribution at the SFT stage is tail mass rather than accuracy.
-
-Claim 5 has its controlled measurement in Result 2, which fixes the amount and location of post-error sampling, and awaits the credit-protocol intervention for its effect on learning.
-
-## Experiment sequence
-
-Ordered to serve the headline question. Derivations precede the measurements they gate, and cheap preparation runs in parallel wherever no dependency binds.
-
-0. **Instrument certification** (B1 to B4 complete, B5 in flight). Take n=16 multi-turn rollouts of the released step-1000 RL checkpoint on the reconstructed panel, scoring with the released and board scorers side by side. The comparison against published numbers closes when B5 lands. Result 4's calibration join is part of this certification.
-
-1. **Coordinate measurement** (chess, released artifacts). Compute total, decision, and entropy-weighted CE per released checkpoint and regress them on published per-run RL slopes. `coordinate_eval` now also emits per-puzzle `line_nll`, so every coordinate CSV carries the teacher-forced $\hat{q}$ histogram and its contrast mass, and the 25-checkpoint re-run with the new column is pending. An interim observation on the 50m axis (n=5) is that all coordinates correlate with the slope near-identically, at about -0.91, which is claim 2's predicted collinearity: on the from-scratch manifold calibration and competence co-move, so on-manifold data cannot separate the coordinates. That makes the fork necessary rather than merely motivated. Result 5 adds a caution, since any regression mixing SFT and RL checkpoints through teacher-forced loss mixes quantities that move in opposite directions.
-
-2. **Near-SFT $\hat{q}$ calibration** (gates the fork's instrument). Because the paper released no standalone SFT checkpoints, the nearest post-SFT artifact is RL step 50. Its n=16 calibration join, currently running, extends Result 4 to the start of RL, and comparing it against the step-1000 join measures how calibration degrades along RL. The exact step-0 requires training an SFT model here from the released `sft_v1_200m_90k` corpus, which the fork needs built in any case. If the near-SFT direct-move mode turns out to be calibrated, the fork can pre-register on cheap teacher-forced histograms. Otherwise it pre-registers on sampled $\hat{q}$ from pass@n panels, with the gate-and-aim decomposition as the candidate cheap surrogate. The exact counterpart runs on the released nonthinking SFT checkpoints from Result 7, which emit moves directly: predicting their published pass@k from teacher-forced $\hat{q}$ histograms alone certifies the coordinate chain end to end with no rollouts.
-
-3. **Calibration and competence derivation** (gates the fork). The drift law and the log-linear window are measured in Result 3. What remains is the fork's pre-registered numbers, meaning the decision-CE gap at matched total CE and the GRPO-slope ratio between branches implied through contrast mass. These have to be ratios rather than absolutes, so that optimizer and step-size constants cancel between branches sharing an architecture and an RL configuration.
-
-4. **Decoupling fork** (headline, chess). Two continued-pretraining branches, one generic and one domain-skewed, stopped at matched total domain loss. Compare decision-weighted loss, contrast mass, and pass@k, then small-GRPO slopes against the pre-registered predictions, with the crossing prediction as the headline form. Corpus preparation is plumbing and proceeds immediately.
-
-5. **Math transfer** (headline, realistic regime). Preparation begins alongside the chess fork rather than after it, covering base checkpoints, evaluation panels, and candidate decision-weighting proxies such as answer-span restriction, verifier-step entropy, and sampled pass@n histograms. Claim 2 predicts that the proxy tracking chess's sampled $\hat{q}$ is the one that transfers.
-
-6. **Reservoir curvature and transfer decomposition** (support). The observational form is done, since Result 6's tail-difference depletion across all 14 released runs bounds off-diagonal transfer below diagonal drain through step 1000. What remains is sampled $\hat{q}$ on a denser checkpoint series, using per-decision Monte Carlo for tail resolution, for the task-level diagonal test, plus evaluation of the local step-5000 checkpoints for the predicted sub-log-linear departure beyond the published window. Result 5's shell analysis tracks the direct-move distribution rather than task success, so the sampled version is the real test.
-
-7. **Group-size sweep** (support). GRPO at K in {4, 8, 32} at matched compute, the causal test behind Result 6's observational K=8 result. Claim 3 predicts pass@k gains track $K$ rather than difficulty alone, and Result 3's estimator constants predict how the slope should scale with $K$ under each advantage normalization.
-
-8. **Credit-protocol intervention** (support). Strict termination against reply replay against post-error masking, read with the policy-evolution taxonomy. Claim 5 predicts the wrong-mode share moves with the protocol.
+1. **Instrument certification (`B5` completion).** Finish $n=16$ multi-turn rollouts on `B5` for the released step-1000 RL checkpoint (alongside completed `B1`–`B4` in Result 4), verifying canonical board scores and released-scorer parity against published numbers.
+2. **Full 25-checkpoint coordinate regression.** Re-run [`coordinate_eval.py`](coordinate_eval.py) across all released checkpoints with per-puzzle `line_nll`, keeping pretraining and thinking formats strictly separate (per Result 5). Interim 50m runs ($n=5$) already show all loss coordinates correlating near -0.91 with RL slope, confirming on-manifold collinearity and motivating the decoupling fork.
+3. **Near-SFT $\hat{q}$ calibration and nonthinking certification.** Extend the Result 4 calibration join to RL step 50 and to a locally trained SFT step-0 checkpoint (from `sft_v1_200m_90k`) to determine whether teacher-forced histograms or a gate-and-aim surrogate can replace expensive `pass@n` rollouts when pre-registering the fork. Independently certify the direct-move coordinate chain by predicting published `pass@k` on the released `nonthinking` SFT checkpoints with zero rollouts.
+4. **Pre-registered fork predictions.** Derive dimensionless branch ratios (decision-CE gap at matched total CE and implied GRPO slope ratios via contrast mass) so architecture and step-size constants cancel before launching training.
+5. **Chess decoupling fork.** Continue pretraining two branches (generic vs domain-skewed) to matched total domain loss, measure decision-weighted loss, contrast mass, and `pass@k`, and test the crossing prediction under small-scale GRPO.
+6. **Math transfer.** Prepare OLMo-2 base checkpoints, GSM8K/MATH evaluation panels, and candidate decision-weighting proxies (answer-span restriction, verifier-step entropy, sampled `pass@n` histograms); test whether the proxy that tracks sampled $\hat{q}$ in chess transfers to math.
+7. **Late reservoir curvature and sampled diagonal test.** Evaluate local step-5000 checkpoints for sub-log-linear curvature past step 1000, and track sampled $\hat{q}$ (using per-decision Monte Carlo for tail resolution) across a denser RL series for a direct task-level test of off-diagonal transfer.
+8. **Group-size sweep.** Run GRPO at $K \in \{4, 8, 32\}$ at matched compute to test whether `pass@k` gains track $K$ (Claim 3) and whether slope scaling matches Result 3's estimator constants.
+9. **Credit-protocol intervention.** Train RL under strict termination, teacher-forced reply replay, and post-error masking at matched compute to test Claim 5's prediction on `B3`–`B5` wrong-mode amplification.
 
 ## Token-level released-pipeline substrate
 
-The action-level results above abstract away tokens. The modules below implement the released pipeline's token-level contracts, so that checkpoints, prompts, rollouts, and rewards remain exchangeable with the released artifacts.
+To keep checkpoints, prompts, rollouts, and rewards exchangeable with the released chess artifacts, the sandbox implements the full token-level pipeline alongside the abstract environments.
 
-Two rewards coexist deliberately. The sandbox's canonical reward replays each rollout's structurally recorded submitted moves through the strict board environment (`board_verdict`). The released text-parsing scorer, whose defects are preserved rather than fixed, including castling always converted as White, exists only to compare against released logs and published numbers. Evaluation reports both, which makes the released reward's defect rate a measured quantity instead of an assumption.
+Two rewards coexist deliberately. Canonical evaluation replays each rollout's structurally recorded submitted moves through the strict `python-chess` board (`board_verdict`). A separate parity scorer preserves the released text-parsing scorer verbatim, including known defects such as castling always converted as White, so any discrepancy against published numbers is measured directly rather than assumed away.
 
-The parity evidence is enumerative. The vendored tokenizer matches the frozen released source on all 53,225 training prompts, all 80,512 recorded environment replies, and 2,000 released eval sequences, encoding and decoding, with zero mismatches. Both vocabulary layouts match the `vocab.json` shipped inside released checkpoints, and the scorer port reproduces recorded scores on released eval logs. These enumerations and the golden-fixture state-machine suite run locally against the pinned artifacts.
-
-The withheld B1 to B5 test set, 1,480 puzzles with bin counts matching the paper, is reconstructed from released eval logs, which is possible because teacher forcing prints the true reply after every `<call_env>`. The reconstruction is cross-validated against the open Lichess puzzle database. Pinned artifact revisions live in the data directory's manifest.
+Parity checks are enumerative. The vendored LAN tokenizer matches the frozen released source with zero mismatches across all 53,225 training prompts, 80,512 recorded environment replies, and 2,000 eval sequences. Both vocabulary layouts (81-token pretrain and 85-token SFT/RL) match shipped `vocab.json` files, the parity scorer reproduces recorded eval-log scores, and a golden-fixture state-machine suite runs locally against pinned artifacts. The withheld 1,480-puzzle `B1`–`B5` test set (matching the paper's bin counts) is reconstructed from released eval logs, where teacher forcing prints true replies after `<call_env>`, and cross-validated against the open Lichess puzzle database. Pinned artifact revisions live in the data directory's manifest.
 
 ## Code map
 
-- [`env.py`](env.py): analytical unique-path environment, exact metrics, and the group-centered update with mean or GRPO-std advantage normalization.
-- [`train.py`](train.py): multi-seed analytical training entry point.
-- [`analytical_drift.py`](analytical_drift.py): drift-law measurement, covering the $q^2$ scaling, estimator rate constants, conversion times, and the log-linear mixture window (Result 3).
+- [`env.py`](env.py): analytical unique-path environment, exact metrics, and group-centered updates (`mean` or GRPO `std`).
+- [`train.py`](train.py): multi-seed CLI for the analytical environment.
+- [`analytical_drift.py`](analytical_drift.py): $q^2$ drift scaling, estimator rate ratios, conversion times, and depth-mixture log-linear sweep (Result 3).
 - [`qhat_validation.py`](qhat_validation.py): calibration of teacher-forced $\hat{q}$ against sampled rollout success (Result 4).
-- [`transfer_shells.py`](transfer_shells.py): shell decomposition of teacher-forced $\hat{q}$ evolution across a checkpoint series (Result 5).
-- [`released_curve_analysis.py`](released_curve_analysis.py): claim-3 gain profiles, tail-difference depletion, and shell deconvolution on the released run grid's published pass@k curves (Result 6).
-- [`sft_dose_analysis.py`](sft_dose_analysis.py): adaptation dose-response and the thinking-against-nonthinking format contribution on the released SFT sweep (Result 7).
-- [`chess_env.py`](chess_env.py): strict and teacher-forced puzzle transition contracts, and the protocol name registry.
-- [`paper_chess.py`](paper_chess.py): paired controlled-policy calibration on the released puzzle topology.
-- [`lan_tokenizer.py`](lan_tokenizer.py): vendored released LAN tokenizer, both vocabulary layouts, move rendering, and the LAN move grammar.
-- [`multi_turn.py`](multi_turn.py): token-level multi-turn rollout state machine, reply protocols, the canonical board reward, and the released parity scorer.
-- [`puzzle_data.py`](puzzle_data.py): the token-level puzzle data contract, meaning prompt plus validated line, with environment replies derived from the line rather than stored beside it, and the parquet loader.
-- [`eval_puzzles.py`](eval_puzzles.py): one-time reconstruction of the withheld B1 to B5 test puzzles from released eval logs and the Lichess database.
-- [`evaluate_checkpoint.py`](evaluate_checkpoint.py): multi-turn pass@k evaluation of released-format checkpoints under either reply protocol.
-- [`coordinate_eval.py`](coordinate_eval.py): teacher-forced loss coordinates per puzzle, meaning total, decision, and entropy-weighted CE plus `line_nll`, whose exponential is the teacher-forced $\hat{q}$.
-- [`figures/`](figures/): the retained public figures, meaning the protocol ablation and the instrument figures for Results 3 through 7.
+- [`transfer_shells.py`](transfer_shells.py): shell decomposition of teacher-forced $\hat{q}$ across a checkpoint series (Result 5).
+- [`released_curve_analysis.py`](released_curve_analysis.py): `pass@k` gain profiles, tail-difference depletion, and shell deconvolution on released RL curves (Result 6).
+- [`sft_dose_analysis.py`](sft_dose_analysis.py): SFT dose-response and thinking-vs-nonthinking format analysis (Result 7).
+- [`chess_env.py`](chess_env.py): strict and teacher-forced chess puzzle environments and protocol registry.
+- [`paper_chess.py`](paper_chess.py): paired controlled-policy calibration on the released puzzle dataset (Results 1–2).
+- [`lan_tokenizer.py`](lan_tokenizer.py): vendored LAN tokenizer, both vocabulary layouts, move rendering, and move grammar.
+- [`multi_turn.py`](multi_turn.py): token-level multi-turn rollout state machine, reply protocols, canonical board scorer, and released parity scorer.
+- [`puzzle_data.py`](puzzle_data.py): token-level puzzle data contract (prompt + validated move line) and parquet loader.
+- [`eval_puzzles.py`](eval_puzzles.py): reconstruction of the withheld `B1`–`B5` test panel from released eval logs and Lichess.
+- [`evaluate_checkpoint.py`](evaluate_checkpoint.py): multi-turn `pass@k` evaluation of released checkpoints under either reply protocol.
+- [`coordinate_eval.py`](coordinate_eval.py): per-puzzle total, decision, and entropy-weighted CE plus `line_nll`.
+- [`figures/`](figures/): figures for Results 2–7.
 
-Raw runs and heavyweight checkpoints stay outside the public source surface. The README carries the equations, protocol, final evidence, interpretation, and next falsifiable experiments needed to understand the work without private run context.
+Raw experiment outputs and large checkpoints stay outside git. This README carries the derivations, protocols, measured results, and open tests needed to follow the work standalone.
