@@ -1,26 +1,16 @@
 # Soft-teacher top-k support
 
-The earlier top-k runs all used a smoothed one-hot oracle teacher. That choice made the support-overlap failure mode easy to see, because the teacher had a single correct token and a uniform tail over the wrong ones. The cost was that the toy was artificially neat. `Overlap@4` became tie-sensitive, since every wrong token shared the same probability, and the support choice was forced to live or die on whether the one correct token landed inside the retained top-k.
+The first four OPD runs used a smoothed one-hot oracle teacher: one sharp target token and a flat uniform tail over every wrong token. That clean contrast exposed the support-mismatch failure mode, but it also made `Overlap@4` tie-sensitive (every wrong token shared the exact same probability) and reduced support selection to a binary test of whether the single target token landed inside top-$k$.
 
-This run asks whether the support-truncation finding survives a less artificial teacher whose support carries graded structure across more than one token. The graded teacher does the following:
+Real distillation teachers distribute probability across plausible alternatives. Here we switch to `soft_reversal`, where the teacher peaks on the correct token, decays exponentially over cyclic content-token distance (controlled by `--teacher_temperature`), and leaves a 0.02 background weight on the separator. We also expand the truncated comparison to three unnormalized top-$k$ support rules ($k=4$ out of 9 actions):
 
-- The correct token remains the teacher mode.
-- Nearby content tokens carry graded probability mass.
-- The separator/special token carries only a small background mass.
+- `student`: the student's current top-$k$ tokens.
+- `teacher`: the teacher's current top-$k$ tokens.
+- `intersection`: tokens present in both top-$k$ sets.
 
-A softer teacher is not automatically a better teacher for the exact-token reward used here. It trades a sharper correctness signal for broader support, and the gradient pulled by reverse KL has both a magnitude and a direction component. Broadening the teacher attenuates the directional component at every position even when its argmax is correct, which is a property worth holding in mind when reading the numbers below.
+## Reproduction
 
-The comparison extends the earlier two-way contrast (full vocabulary versus top-k) into a three-way contrast over how the top-k support itself is chosen:
-
-- `student`: the student's current top-k tokens.
-- `teacher`: the teacher's current top-k tokens.
-- `intersection`: only tokens present in both top-k sets.
-
-The top-k loss remains the unnormalized reverse-KL contribution over the chosen support, keeping the diagnostic structure consistent with the earlier runs.
-
-## Commands
-
-Run from the repository root:
+Broad soft teacher (`teacher_temperature=1.0`, writes `opd_sandbox/analysis/results/soft_teacher_topk.csv` and `opd_sandbox/analysis/results/soft_teacher_topk.png`):
 
 ```bash
 python -m opd_sandbox.experiments.soft_teacher_topk \
@@ -39,13 +29,11 @@ python -m opd_sandbox.experiments.soft_teacher_topk \
   --output_dir opd_sandbox/analysis/results
 ```
 
-The sharper-teacher sanity check used the same protocol with `--teacher_temperature 0.5` and output directory `opd_sandbox/analysis/results/soft_teacher_topk_temp05`.
+Sharper soft teacher: same command with `--teacher_temperature 0.5` and `--output_dir opd_sandbox/analysis/results/soft_teacher_topk_temp05` (writing `soft_teacher_topk.csv` and `soft_teacher_topk.png` inside that directory).
 
-The two runs write `opd_sandbox/analysis/results/soft_teacher_topk.csv` and `opd_sandbox/analysis/results/soft_teacher_topk.png` for the broad teacher, and `opd_sandbox/analysis/results/soft_teacher_topk_temp05/soft_teacher_topk.csv` with `opd_sandbox/analysis/results/soft_teacher_topk_temp05/soft_teacher_topk.png` for the sharper one, so the two temperatures produce parallel result sets that are read against each other below.
+## Broad soft teacher (`teacher_temperature=1.0`)
 
-## Final result: broad soft teacher
-
-With `teacher_temperature=1.0`, even full-vocabulary reverse KL fails to solve the exact-token reversal task in 300 steps. The baseline itself carries the first finding, which is that an argmax-correct teacher can be too diffuse for the exact reward metric at fixed compute. Every support-choice row below has to be read against that baseline and not against the sharp-teacher runs. Values are means across three seeds, with the standard error in parentheses.
+Step-300 greedy evaluation (mean (sample SD) across three seeds):
 
 | Support | Warmup steps | Final test error | Final entropy |
 | --- | ---: | ---: | ---: |
@@ -63,13 +51,11 @@ With `teacher_temperature=1.0`, even full-vocabulary reverse KL fails to solve t
 | intersection | 200 | 0.8585 (0.0135) | 2.1413 (0.0410) |
 | intersection | 250 | 0.7424 (0.0143) | 2.1577 (0.0195) |
 
-Reading down the support blocks rather than across the warmup columns is what exposes the ordering, since within each support the warmup trend is mild compared to the gap between supports.
+The full-vocabulary row delivers the first finding before any truncation enters: even with exact reverse KL over all 9 actions, the student finishes at 0.5112 error in 300 steps. The teacher's argmax is 100% accurate at every position, yet broadening its probabilities compresses $\log \pi_{\text{teacher}}(a)$ differences across nearby tokens and weakens the directional term in the reverse-KL gradient. Under that diffuse teacher, every $k=4$ variant struggles badly; `student` support collapses back toward uniform (0.69–0.84 error, entropy 2.197), whereas `teacher` and `intersection` support actively collapse to 1.0000 error with lower entropy (1.76–1.86) through 100–200 warmup steps.
 
-The broad teacher makes every support choice look pessimistic. Student-top-k is the least damaging of the truncated variants but still trails full-vocabulary RKL by a wide margin. Teacher-top-k and intersection-top-k are worse, and the reason is the student-weighting in the reverse-KL gradient. A token can sit inside the teacher's top-k and still produce a weak update if the student currently assigns it little probability. Concentrating the retained support on the teacher's side of the picture does not help when the bottleneck is on the student's side.
+## Sharper soft teacher (`teacher_temperature=0.5`)
 
-## Final result: sharper soft teacher
-
-With `teacher_temperature=0.5`, full-vocabulary RKL improves substantially and the support-choice story becomes more informative:
+Step-300 greedy evaluation (mean (sample SD) across three seeds):
 
 | Support | Warmup steps | Final test error | Final entropy |
 | --- | ---: | ---: | ---: |
@@ -87,15 +73,11 @@ With `teacher_temperature=0.5`, full-vocabulary RKL improves substantially and t
 | intersection | 200 | 0.6394 (0.0380) | 2.1768 (0.0104) |
 | intersection | 250 | 0.7131 (0.0435) | 2.1792 (0.0106) |
 
-The ordering inverts relative to the broad-teacher table, which is the result worth pausing on, because nothing about the support-selection rule changed between the two runs.
+Halving the teacher temperature nearly halves full-vocabulary error (0.2658) and completely inverts the cold-start ranking of the support rules. At 0 warmup, `teacher` (0.6768) and `intersection` (0.6631) now clearly outperform `student` support (0.8471). After 250 warmup steps, the ranking flips back again, with `student` support (0.6773) finishing slightly ahead of both `intersection` (0.7131) and `teacher` (0.7358). None of the $k=4$ variants matches full-vocabulary reverse KL within 300 steps.
 
-The sharper-teacher run changes the reading. Teacher-support and intersection-support are better than student-support at cold start, because student-support spends its early updates reinforcing arbitrary student-preferred tokens that have no relationship to the teacher's preference. After enough full-vocabulary warmup the picture flips. Student-support becomes competitive again, and at 250 warmup steps it has the lowest top-k final error among the truncated variants. None of the $k=4$ variants catches full-vocabulary RKL, because the support restriction is still too severe for the task and horizon.
+## Switch-point diagnostics
 
-## Switch diagnostics
-
-The switch rows expose why high teacher mass on the selected support is not enough on its own to predict stable switching.
-
-Taking the broad teacher at 250 warmup steps first, every row below shares an identical switch state, since the warmup phase is full-vocabulary regardless of which support the truncation will later use. Only the last three columns differ, which makes them the only candidates for predicting the outcome.
+Broad teacher at 250 warmup steps (identical pre-switch checkpoint across all three supports):
 
 | Support | Switch error | Top-1 agreement | Reward | Student mass | Teacher mass | Support size |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -103,9 +85,7 @@ Taking the broad teacher at 250 warmup steps first, every row below shares an id
 | teacher | 0.6075 | 0.4004 | 0.1738 | 0.5981 | 0.8727 | 4.0000 |
 | intersection | 0.6075 | 0.4004 | 0.1738 | 0.4870 | 0.6302 | 2.6536 |
 
-Teacher-support captures the most teacher probability mass and produces the worst final model. Reverse KL is an expectation under the student, and teacher mass outside the student's own high-probability region does not pull strongly enough to recover.
-
-The sharper teacher at cold start puts the same three columns under the opposite verdict.
+Sharper teacher at cold start (0 warmup):
 
 | Support | Switch error | Top-1 agreement | Reward | Student mass | Teacher mass | Support size |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -113,22 +93,23 @@ The sharper teacher at cold start puts the same three columns under the opposite
 | teacher | 0.8773 | 0.1009 | 0.1055 | 0.4357 | 0.9685 | 4.0000 |
 | intersection | 0.8773 | 0.1009 | 0.1055 | 0.2778 | 0.4459 | 1.6888 |
 
-Here teacher and intersection support beat student support despite lower student mass on the retained set. The teacher is sharp enough that even the restricted off-student signal is meaningful, while student-support mostly reinforces arbitrary early student modes.
+Those two switch tables make clear why no single support-mass metric picks the winner. Under the broad teacher at 250 warmup steps, `teacher` support captures the highest teacher probability mass (0.8727) yet finishes worst (0.9173 error). Under the sharper teacher at cold start, `intersection` captures the *lowest* student mass (0.2778) and lowest teacher mass (0.4459, average width 1.69 tokens) yet achieves the strongest cold-start accuracy (0.6631).
 
-## Interpretation
+## Why unnormalized truncation leaks mass and flips the winning support
 
-Once the teacher is allowed to be soft, three caveats attach to the hard-oracle top-k story, and they compound.
+The sharpest clue in the tables is `teacher` support hitting 1.0000 error with 1.85 entropy at `teacher_temperature=1.0`. A starved update would stall near random error (0.88) or hold the warmup checkpoint (0.61); reaching 1.0000 error means gradient descent actively drove the student's argmax off the target token onto an excluded action.
 
-Teacher entropy turns out to be a first-order variable. A broad teacher can be argmax-correct and still be a weak exact-reward teacher at fixed compute, because the reverse-KL gradient carries a directional component proportional to how much $\log \pi_{\text{teacher}}(a)$ varies across the support. Broadening the teacher flattens that variation, so the per-token pull shrinks even where the teacher's argmax is right. The full-vocabulary baseline in the broad-teacher table is the cleanest witness, and since no truncation is involved there, the effect cannot be a top-k artifact.
+The stationary point of the unnormalized truncated objective explains both that collapse and why the winning support flips across regimes. For any fixed proper subset $S_k$ of the vocabulary, minimizing $\mathcal{L}_k = \sum_{a \in S_k} \pi_{\text{student}}(a)\log(\pi_{\text{student}}(a)/\pi_{\text{teacher}}(a))$ places zero penalty on probability mass placed in the excluded complement $S_k^c$. Setting the derivative $\log(\pi_{\text{student}}(a)/\pi_{\text{teacher}}(a)) + 1 = 0$ gives the unconstrained interior minimum
 
-That feeds the second caveat, which is that support choice depends on alignment and not on teacher mass alone. Teacher-support and intersection-support beat student-support at cold start when the teacher is sharp, because student-support spends its early updates over-trusting arbitrary student modes. After enough warmup the ordering flips back, since reverse KL then has usable mass where the student already assigns probability. Neither choice wins globally.
+```math
+\pi_{\text{student}}^*(a) = \frac{\pi_{\text{teacher}}(a)}{e} \quad (a \in S_k), \qquad \sum_{a \notin S_k} \pi_{\text{student}}^*(a) = 1 - \frac{1}{e}\sum_{a \in S_k} \pi_{\text{teacher}}(a)
+```
 
-The third caveat explains why. Teacher mass on the selected support is necessary and not sufficient, because a teacher-top-k set can carry high teacher mass and still produce a weak training signal when the student holds little mass there. Choosing between teacher-support and student-support is a trade between teacher-signal density and student-mass weight, and which side binds changes from run to run.
+which actively dumps at least $1 - 1/e \approx 63\%$ of student probability mass into the excluded tail while capping every retained action at $\pi_{\text{teacher}}(a)/e$.
 
-What comes out is narrower and stronger than "top-k needs warmup." Support-truncated OPD needs a sufficiently sharp teacher signal and a sufficiently aligned student support at the same time, and which top-k support is least misleading depends on which of the two preconditions is missing. These runs yield no global ordering over support choices. Student, teacher, and intersection support each fail for a different reason as teacher entropy, student mass, or behavioral alignment gives out.
+Evaluating that equilibrium at both temperatures explains every row in the tables:
 
-This is closer to the large-model OPD story than the hard-oracle result alone. The reason same-family / cold-start OPD recipes work in practice is that the teacher is sharp and the local support is meaningful for the student, beyond the simpler claim that overlap is high.
+- **Broad teacher (`temperature=1.0`):** The teacher places mean probability 0.466 on the target and 0.8727 across its top 4, capping the target's equilibrium probability at $0.466/e \approx 0.172$ while dumping 68% of mass into the five excluded actions. Because the separator's unnormalized weight (0.02) lies strictly below the teacher's top 4 on every position, it is permanently excluded from `teacher` support and absorbs leaked mass across every step, driving greedy error to 1.0000. Under `student` support, whichever tokens rise into the top 4 rotate into the loss and get pushed back down, flattening the policy to uniform (entropy 2.1972) instead of collapsing onto a permanently shielded wrong token.
+- **Sharper teacher (`temperature=0.5`):** Halving temperature raises the target's equilibrium probability to $0.751/e \approx 0.276$ (more than double the 0.129 average across five excluded actions) and drops distance-2 content weights to $e^{-4} \approx 0.0183 < 0.02$, pulling the separator *inside* the teacher's top 4 on every label. With no wrong token permanently shielded from the loss, `teacher` and `intersection` support jump from 1.0000 error to 0.64–0.68 at cold start, outperforming `student` support (0.85) because they avoid reinforcing arbitrary early student modes. Even after 250 warmup steps, however, the student has not driven excluded-tail probability close enough to zero (full-vocab entropy is still 1.32), so the unnormalized interior minimum pulls probability back out of any $k=4$ support and leaves `student` support only slightly ahead (0.68 vs 0.71–0.74).
 
-## Scope
-
-No globally preferable top-k support for LLM OPD comes out of these runs, and the more useful result is the reason why: a single overlap or mass-on-support number does not contain enough information to pick one. The choice is an interaction between teacher entropy, student mass on the retained support, and behavioral alignment, so picking a winner means measuring all three together.
+This completes the picture from the earlier hard-oracle runs. Unnormalized support-truncated OPD requires three conditions simultaneously: a sharp enough teacher contrast, a student already concentrated tightly enough to suppress probability leakage into the excluded tail, and a support rule matched to which of those constraints is currently binding. Neither student mass, teacher mass, nor overlap alone certifies safety.

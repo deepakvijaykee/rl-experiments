@@ -1,32 +1,30 @@
 # vpo_sandbox
 
-A toy Vector Policy Optimization sandbox for vector-reward, test-time-search experiments.
+A focused PyTorch sandbox for Vector Policy Optimization (VPO) on multi-objective, test-time-search tasks.
 
-VPO does not fit the scalar `rl_sandbox.Batch` contract, and forcing it to would hide the part that makes VPO interesting. A rollout here is a set of candidate answers, each candidate carries a reward vector, and the training reward is computed over the whole set. Every one of those three departs from the scalar contract, and expressing them as optional fields on that contract would leave the reader unable to see which invariants a VPO run depends on. Its own package keeps them in the open.
+Scalar RL post-training implicitly assumes that deployment will draw a single answer from the policy under one fixed objective. When test-time search instead picks among multiple candidates across competing criteria, optimizing a single scalarized reward collapses probability mass onto one compromise answer and throws away search headroom. `vpo_sandbox` lives outside [`rl_sandbox/`](../rl_sandbox/) because fixing that assumption changes the batch contract itself: rather than scalar rollouts in `rl_sandbox.Batch`, each rollout here emits a *set* of `num_candidates` answers, each answer receives a *vector* reward, and group advantages come from a set-level score.
 
-## Why the set reward has this shape
+## Why the set reward produces diversity without a diversity bonus
 
-The starting assumption is a deployment one. If test-time search is going to choose among several candidates, then training should be optimizing the quality of the pool the search draws from, not the quality of any single answer in it. The set reward is what encodes that:
+VPO replaces single-answer reward with an expectation over random linear scalarizations of the best candidate in the set:
 
 ```math
-\text{set reward} = \mathbb{E}_{w \sim \mathrm{Dirichlet}}\bigl[\max_y w^\top r(x, y)\bigr]
+R_{\text{set}}(x, Y) = \mathbb{E}_{w \sim \mathrm{Dirichlet}}\bigl[\max_{y \in Y} w^\top r(x, y)\bigr]
 ```
 
-The order of the two operators is the whole design. The max sits inside and the average sits outside, so the score asks whether the set contains a good answer for each scalarization drawn, rather than whether the set is good on average under the average scalarization. Swapping them would give $\max_y (\mathbb{E}_w[w])^\top r$, which is just best-of-n under the mean weight vector and carries no preference at all for how the candidates differ from one another. As written, the score is a maximum of linear functions of the reward vectors and therefore convex in the candidate set, which is what makes coverage pay: two candidates that each win on a different region of weight space score strictly higher than two copies of the compromise answer that wins on neither. This is where the pressure toward keeping a spread of trade-offs comes from, and it comes from the estimator rather than from an added diversity bonus.
+The geometry of this objective comes entirely from placing the maximum *inside* the expectation. For any candidate set $Y$, the inner term $\max_{y \in Y} w^\top r(x, y)$ is the support function of the convex hull of its reward vectors. By Jensen's inequality, averaging that maximum over simplex weights $w$ strictly rewards expanding the outer Pareto frontier of the candidate pool: two specialized answers that each win on a different region of weight space outscore two copies of a compromise answer that wins nowhere. Swapping the expectation inside the maximum collapses the objective to $\max_y (\mathbb{E}[w])^\top r(x, y)$, ordinary best-of-$n$ under one fixed average weight vector, with zero incentive for candidates to cover different trade-offs. Diversity therefore emerges directly from the estimator rather than from an auxiliary entropy or repulsion bonus.
 
-Sharing the Dirichlet draws across every rollout set in a prompt group matters for a separate reason. Group advantages are computed by centering within the group, so if each rollout set were scored under its own independent weight draws, the differences between rollout sets would mix set quality with the noise of the weight sampling. Reusing one batch of draws across the group is the common-random-numbers trick: the comparison becomes paired, and what survives the centering is the difference between candidate sets rather than the difference between the scalarizations they happened to be judged under.
+Two implementation details keep the gradient clean inside GRPO. First, all rollout sets belonging to the same prompt group share one Monte Carlo batch of `--num_weight_samples` (default 16) Dirichlet draws. Reusing the same scalarizations across the group (common random numbers) pairs the comparison so within-group centering isolates differences in candidate-set coverage rather than Monte Carlo noise from independent weight samples. Second, the resulting group-normalized set advantage is broadcast uniformly to every candidate in the set inside a clipped PPO/GRPO surrogate. Because the reward is an indivisible property of the set, uniform broadcast reinforces specialized corner candidates alongside compromise candidates whenever the pool as a whole covers weight space well.
 
-The set advantage is then broadcast unchanged to every candidate inside the set, which is a choice about credit granularity and worth understanding as one. The reward is a property of the set, so any candidate-level attribution would have to be invented rather than derived, and the uniform broadcast is what the reward actually licenses. A set that covered the weight space well reinforces every one of its members, including the candidate that lost under most draws precisely because it was off covering a corner.
+## Task, model, and bracketing baselines
 
-## What the local implementation keeps
+`ParetoFrontTask` is a two-objective contextual bandit whose action table contains five Pareto-optimal points spanning `[1.00, 0.00]` through `[0.60, 0.60]` to `[0.00, 1.00]`, plus two dominated actions. `SetPolicy` combines a prompt embedding with per-slot embeddings through a shared MLP head so different candidate slots can specialize cleanly without importing a causal LM stack.
 
-Every prompt samples a GRPO group of rollout sets. Each rollout set contains `num_candidates` sampled answers, and each candidate has a vector reward $r(x, y)$. VPO draws a batch of Dirichlet scalarization weights and shares those draws across every rollout in a prompt group, which is what makes within-group advantages comparable across rollout sets rather than across independently scalarized samples. The set reward $\mathbb{E}_w[\max_y w^\top r(x, y)]$ is then group-normalized and applied through a PPO/GRPO clipped surrogate, with the same advantage broadcast to every candidate inside the set.
+Two scalar baselines run through the same trainer and bracket VPO from opposite sides. `ScalarGRPO` (`--num_candidates 1`) trains single-answer rollouts under fixed deployment weights `gold_weights = [0.5, 0.5]`. `MultiRLVR` (`--num_candidates > 1`) keeps multi-candidate rollouts and the `max` operator, scoring each set by $\max_y w_{\text{gold}}^\top r(x, y)$ under the fixed deployment weights alone. Comparing `VPOGRPO` against `MultiRLVR` holds rollout count and best-of-$n$ selection fixed, isolating the exact contribution of averaging over sampled scalarizations. Both baselines enforce `--num_candidates` validation so misconfigured runs fail loudly. Large-LM domains and distributed rollout infrastructure stay out of scope.
 
-`ScalarGRPO` and `MultiRLVR` are kept alongside as scalar baselines, and they bracket VPO from two directions. `ScalarGRPO` scores a single answer under the fixed deployment weights, so it is the ordinary single-answer case. `MultiRLVR` keeps the multi-candidate rollout but scores it as $\max_y w_{\text{gold}}^\top r$, best-of-n under one fixed scalarization, which isolates exactly the contribution of averaging over sampled weights: it gets the same rollout budget and the same max, and differs only in never seeing more than one direction in reward space. Both baselines carry explicit config checks for single-answer versus multi-answer rollouts, so a misconfigured run fails loudly rather than silently dropping the candidate dimension.
+## Running
 
-The scope stays small so that the two things under study stay visible. The policy is a prompt and answer-slot embedding model instead of a causal LM, and the task is a two-objective Pareto-front bandit. Between them they pin down the reward estimator and the search-diversity contract, and they leave out the distributed rollout infrastructure, which is the part of the original VPO setup this sandbox makes no attempt to reproduce.
-
-## Run
+VPO:
 
 ```bash
 python -m vpo_sandbox.train \
@@ -39,7 +37,7 @@ python -m vpo_sandbox.train \
   --num_seeds 3
 ```
 
-Scalar single-answer GRPO baseline:
+Single-answer scalar baseline:
 
 ```bash
 python -m vpo_sandbox.train \
@@ -49,7 +47,7 @@ python -m vpo_sandbox.train \
   --group_size 8
 ```
 
-Multi-answer scalar baseline:
+Multi-candidate scalar baseline:
 
 ```bash
 python -m vpo_sandbox.train \
@@ -59,8 +57,8 @@ python -m vpo_sandbox.train \
   --group_size 8
 ```
 
-## What to read off the run
+## Reading the evaluation metrics
 
-The metrics that decide whether VPO is doing what it is supposed to do are `best_at_1`, `best_at_3`, `best_at_9`, and `pool_diversity_l1`, and they have to be read together because either one alone can be satisfied the wrong way. The `best_at_k` family uses the fixed scalar deployment reward and answers whether the candidate pool covers good answers under search. `pool_diversity_l1` measures spread in reward-vector space inside each emitted candidate set and answers whether the pool genuinely covers different trade-offs rather than collapsing to near-duplicates.
+`ParetoFrontTask.evaluate` reports `best_at_1`, `best_at_3`, `best_at_9`, and `pool_diversity_l1`, and the four have to be read together. `best_at_k` draws multiple candidate sets per prompt and records the highest fixed-weight (`gold_weights = [0.5, 0.5]`) scalar reward among the first $k$ candidates; `pool_diversity_l1` measures mean pairwise $L_1$ distance in reward-vector space inside each generated `num_candidates` set (zero when `num_candidates=1`).
 
-Taken separately, each one is gameable. A policy can hold high diversity by emitting candidates that are merely different and uniformly mediocre, and it can hold a strong `best_at_1` by collapsing onto the single scalarized optimum, which is the exact behavior VPO exists to avoid. The claim worth testing is the joint one. VPO should widen the gap between `best_at_9` and `best_at_1` relative to the scalar baselines while keeping `best_at_1` competitive, and only that combination distinguishes extra candidates that carry useful alternatives from extra candidates that pad the set.
+Either family alone can be satisfied trivially. A mediocre policy can achieve high `pool_diversity_l1` by emitting varied low-reward actions, while a collapsed scalar baseline can hit the maximum single-weight score (0.60 at `[0.60, 0.60]`) on `best_at_1` with zero diversity and zero search headroom. Under VPO, specialized slots span distinct Pareto trade-offs: `pool_diversity_l1` rises sharply and `best_at_9 - best_at_1` widens relative to the scalar baselines, while the candidate pool still recovers the 0.60 fixed-weight optimum within `best_at_3` and `best_at_9`.
