@@ -1,46 +1,70 @@
 # pedagogy_sandbox
 
-A toy sandbox for Pedagogical RL, implementing the core algorithmic structure of [Pedagogical RL](https://noahziems.com/pedagogical-rl).
+A small PyTorch testbed for [Pedagogical RL](https://noahziems.com/pedagogical-rl), testing how an answer-conditioned teacher can learn to write completions that a weaker student can imitate cleanly.
 
-This package addresses the intersection of two bottlenecks exposed elsewhere in the repository. [`learnability_sandbox/`](../learnability_sandbox/) shows why purely on-policy RL stalls in the cold regime: when a student cannot yet solve a task, every rollout fails, group-centered advantages vanish, and extra on-policy sampling creates no task direction. Privileged rollout acquisition crosses that barrier by letting a teacher that sees the answer generate correct trajectories, yet blindly imitating a privileged teacher walks straight into the support-mismatch wall studied in [`opd_sandbox/`](../opd_sandbox/): a correct trajectory far outside the student's current distribution forces large, destabilizing imitation updates.
+A teacher policy $\pi_{\text{teacher}}$ that sees the ground-truth answer can easily produce correct solutions to hard prompts. Running SFT on those completions can still destabilize the student policy $\pi_\theta$ whenever the teacher uses tokens that $\pi_\theta$ currently views as nearly impossible. Pedagogical RL puts student learnability directly into the teacher's RL reward, while letting the student downweight any remaining unlikely tokens during imitation.
 
-Pedagogical RL resolves both problems by making student learnability part of the teacher's RL reward. Because each step maintains two policies (initialized as copies of the same base `CausalTransformer`) and two prompt views, a privileged teacher seeing $(x, c)$ and an unprivileged student seeing only $x$, the protocol does not fit `rl_sandbox.Batch` and lives in its own package.
+## The task and alternating training loop
 
-## Why the teacher reward is multiplicative and spike-aware
+`HintedArithmeticTask` keeps the setup small enough to inspect by hand. Both $\pi_\theta$ (student) and $\pi_{\text{teacher}}$ start as identical copies of a small `CausalTransformer`, seeing different prompts for the same problem:
 
-During the teacher step, rollouts sampled from the privileged teacher are scored by the frozen student and rewarded with the product of task correctness and a learnability factor in $(0, 1]$:
+- **Student prompt $x$:** two input tokens followed by a query separator, e.g. `[2, 4, ?]`.
+- **Teacher prompt $(x, c)$:** the same inputs plus a hint separator and the target modular sum `(2 + 4) mod 5 = 1`, e.g. `[2, 4, HINT, 1, ?]`.
+
+Both policies emit a 3-token completion $y = (y_1, y_2, y_3)$ over 7 total actions (`completion_len=3`, `content_vocab_size=5`). Task reward $r(x, c, y)$ is 1 iff $y_3$ equals the modular sum. Because the first two scratch tokens are unconstrained, many completions earn reward 1 while having very different log-probabilities under $\pi_\theta$. Those scratch tokens give the learnability term room to steer $\pi_{\text{teacher}}$ toward solutions $\pi_\theta$ can follow.
+
+At these default dimensions, random guessing hits the right final token $1/7$ of the time (about 14%), so `group_size=8` produces mixed-reward groups on about 71% of prompts from step 0. This toy therefore isolates the teacher reward and gated SFT mechanics rather than a zero-reward cold-start wall.
+
+Each outer step alternates two updates:
+
+1. **Teacher GRPO step:** $\pi_{\text{teacher}}$ samples `group_size` completions per prompt, the frozen student $\pi_\theta$ scores how unlikely each completion looks given only $x$, and $\pi_{\text{teacher}}$ updates via GRPO on the combined correctness-and-learnability reward.
+2. **Student imitation step:** the updated teacher draws a fresh `group_size=1` batch of completions without filtering out wrong ones, and $\pi_\theta$ trains on them under a gated cross-entropy loss.
+
+## Why the teacher reward multiplies correctness by a spike penalty
+
+During the teacher step, each completion $y$ earns the product of task correctness and a learnability factor in $(0, 1]$:
 
 ```math
-R_{\text{pedagogy}} = R(x, c, \tau)\, G_{\text{spike}}(\tau \mid x), \qquad G_{\text{spike}}(\tau \mid x) = \exp\bigl(-\lambda \cdot \text{spike\_penalty}\bigr)
+r_{\text{pedagogy}}(x, c, y) = r(x, c, y)\, \exp\bigl(-\lambda \cdot \text{spike penalty}(y \mid x)\bigr)
 ```
 
-where $\lambda$ is `--learnability_lambda`. Multiplying the two factors enforces a strict conjunction: an incorrect solution earns zero regardless of how familiar its tokens look to the student, and a correct solution the student cannot follow is discounted toward zero. An additive penalty such as $R - \lambda \cdot \mathrm{NLL}$ (implemented here as the `TeacherRL` ablation) allows a wrong completion to buy back reward simply by being predictable, introducing a real trade-off between correctness and ease that the product form forbids.
+Here $\lambda$ is `--learnability_lambda`. Multiplying the two factors enforces an "and" condition: a wrong answer always earns 0 no matter how natural its tokens look to $\pi_\theta$, and a right answer $\pi_\theta$ cannot follow gets pushed toward 0. An additive penalty such as $r - \lambda \cdot \text{avg surprisal}$ (the `TeacherRL` ablation) lets a wrong completion buy back reward simply by emitting predictable tokens.
 
-The learnability penalty itself is designed around a single failure mode of sequence averages. A trajectory that matches the student comfortably on nineteen tokens but jumps through one impossible step is not a learnable trajectory, yet averaging surprisal across all twenty positions washes that single blocking step out. `spike_learnability` instead measures the per-position surprise gap under the frozen student,
+The penalty itself avoids a weakness of sequence-averaged negative log-likelihood. A completion that looks plausible on most positions but jumps through one nearly impossible token is still hard to imitate, yet averaging across all positions hides that single jump. `spike_learnability` measures each token's log-probability gap below the student's top choice:
 
 ```math
-\text{gap}_t = \max_a \log \pi_{\text{student}}(a \mid s_t) - \log \pi_{\text{student}}(a_t \mid s_t)
+\text{gap}_t = \max_a \log \pi_\theta(a \mid x, y_{\lt t}) - \log \pi_\theta(y_t \mid x, y_{\lt t})
 ```
 
-which vanishes when the student already ranks the teacher's token first and grows as the teacher moves further off the student's mode. Those gaps are aggregated across positions with a length-normalized log-sum-exp at inverse temperature $\beta$ (`--spike_beta`):
+This gap is 0 when $\pi_\theta$ already ranks the teacher's token first and grows as the teacher moves off the mode of $\pi_\theta$. A length-normalized log-sum-exp at inverse temperature $\beta$ (`--spike_beta`, distinct from the KL coefficient in `rl_sandbox`) aggregates those gaps across positions:
 
 ```math
-\text{spike\_penalty} = \frac{1}{\beta}\left(\log \sum_{t=1}^{T} \exp(\beta\,\text{gap}_t) - \log T\right)
+\text{spike penalty} = \frac{1}{\beta}\left(\log \sum_{t=1}^{T} \exp(\beta\,\text{gap}_t) - \log T\right)
 ```
 
-As $\beta \to 0$, this converges to the mean surprise gap; as $\beta$ grows, it approaches the maximum gap across the trajectory, allowing a single blocking token to veto an otherwise comfortable solution.
+As $\beta \to 0$, this reduces to the mean gap. At larger $\beta$ (default 5.0), it tracks the largest single-token jump so one alien token can veto an otherwise easy completion.
 
-## Why the student assimilation gate suppresses surprising tokens
+## How the student imitation gate works
 
-After updating the teacher with GRPO, the student assimilates a fresh batch of `group_size=1` teacher rollouts under a token-level cross-entropy loss weighted by $\mathrm{sigmoid}\bigl(\kappa\,(\log \pi_{\text{student}}(a_t \mid s_t) - \gamma)\bigr)$ (`--gate_kappa`, `--gate_gamma`), normalized by the sum of weights per sequence. Notice the direction of the gate: it assigns weight near 1 to tokens the student already finds somewhat plausible and weight near 0 to tokens it finds highly surprising. That is the exact opposite of hard-example mining, and it aligns the two halves of the algorithm around the same boundary. The teacher reward filters out trajectories containing severe surprise spikes, and the student gate skips any residual spikes that still slip through, keeping imitation inside the student's reachable neighborhood. Gate weights are recomputed under the live student on every assimilation batch rather than cached from the teacher rollout so gating always tracks the student's current distribution.
+In the imitation step, $\pi_\theta$ trains on teacher completions under stop-gradient token weights normalized per completion:
 
-## Task, baselines, and scope
+```math
+w_t = \mathrm{sigmoid}\bigl(\kappa\,(\log \pi_\theta(y_t \mid x, y_{\lt t}) - \gamma)\bigr), \qquad \mathcal{L}_{\text{imitation}}(\theta) = -\frac{\sum_{t=1}^{T} \mathrm{sg}(w_t)\,\log \pi_\theta(y_t \mid x, y_{\lt t})}{\sum_{t=1}^{T} \mathrm{sg}(w_t)}
+```
 
-`HintedArithmeticTask` gives the student two input tokens and asks for a short completion ending in their modular sum; the privileged teacher sees the same inputs plus the target answer. Because the intermediate scratch tokens before the final answer are unconstrained, many distinct trajectories achieve task reward 1 while differing sharply in how natural they look to the student. Those scratch positions give the learnability term real degrees of freedom to select over.
+Here $\kappa$ is `--gate_kappa` and $\gamma$ is `--gate_gamma`. Weights are recomputed under the current $\pi_\theta$ on every batch so gating tracks what the student currently knows.
 
-Three methods run through the same alternating loop: `PedagogicalRL` (teacher GRPO on $R \cdot G_{\text{spike}}$ plus surprisal-gated student imitation), `TeacherRL` (additive, spike-oblivious teacher reward $R - \lambda \cdot \text{avg\_surprisal}$ followed by plain student SFT), and `StudentGRPO` (purely on-policy student GRPO with no teacher). Large-model serving, learned process verifiers, distributed rollout workers, and benchmark claims on the original post's MATH or RiR evaluations remain out of scope.
+Notice the direction of the gate: plausible tokens get weight near 1, while highly unlikely tokens get weight near 0. That is the opposite of hard-example mining. Together, the teacher reward discourages completions with severe single-token jumps, and the student gate downweights residual jumps relative to the rest of the completion. Because weights are divided by $\sum_t w_t$ inside each completion, uniformly small weights across all tokens cancel out rather than halting updates. The gate filters selectively only when a completion mixes plausible tokens with isolated spikes.
 
-## Running
+## Baselines and running
+
+Three methods run through the same trainer:
+
+- `PedagogicalRL`: teacher GRPO on the multiplicative spike reward plus gated student SFT.
+- `TeacherRL`: additive, average-NLL teacher reward ($r - \lambda \cdot \text{avg surprisal}$) plus plain student SFT.
+- `StudentGRPO`: purely on-policy student GRPO with no teacher.
+
+No multi-seed sweep tables are committed yet. Run the commands below to compare the three curves directly:
 
 ```bash
 python -m pedagogy_sandbox.train \
@@ -50,19 +74,15 @@ python -m pedagogy_sandbox.train \
   --num_steps 300 \
   --eval_every 20 \
   --num_seeds 3
-```
 
-Baselines:
-
-```bash
 python -m pedagogy_sandbox.train --method StudentGRPO
 python -m pedagogy_sandbox.train --method TeacherRL
 ```
 
-## Reading the training diagnostics
+## Reading the diagnostics
 
-The logged metrics reveal whether the two-policy loop stays coupled when read in pairs:
+Read the logged CSV columns in pairs to check whether the teacher and student stay aligned:
 
-- `task_reward` beside `pedagogy_reward` (and `learnability`): a widening gap shows the teacher solving the task through trajectories the student cannot absorb.
-- `spike_penalty` beside `max_surprise_gap`: distinguishes uniformly slightly unfamiliar completions from completions blocked by one hard token.
-- `assim_gate_mean` beside `test_error` and `teacher_sample_task_reward`: if `assim_gate_mean` collapses toward zero, student assimilation has quietly stalled even while the teacher's own accuracy continues to rise.
+- `task_reward` beside `pedagogy_reward` and `learnability`: a widening gap shows $\pi_{\text{teacher}}$ solving the task via completions $\pi_\theta$ finds unlikely.
+- `spike_penalty` beside `max_surprise_gap`: separates mildly unfamiliar completions from completions blocked by one hard token.
+- `assim_gate_mean` beside `test_error` and `teacher_sample_task_reward`: if `assim_gate_mean` collapses toward 0 while teacher reward climbs, $\pi_{\text{teacher}}$ has drifted far off the distribution of $\pi_\theta$ and per-sequence normalization can no longer selectively filter wholly alien completions.

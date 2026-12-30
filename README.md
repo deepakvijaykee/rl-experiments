@@ -1,36 +1,157 @@
 # rl-experiments
 
-This repository is a suite of small PyTorch sandboxes for dissecting how reinforcement learning post-training methods actually move a policy.
+Small PyTorch sandboxes for testing how reinforcement learning post-training algorithms move a language model policy.
 
-Most post-training papers organize progress around benchmark leaderboards, where large batches, long horizons, and distributed rollout workers smooth over the underlying training dynamics. When a large run stalls or collapses entropy, the failure surfaces only after days of compute, and by then it is hard to tell whether the cause was reward sparsity, off-policy drift, noisy verification, or advantage normalization. Working with small models and short horizons on a single GPU inverts that trade-off. Every gradient update, importance ratio, entropy shift, and group advantage stays directly visible, making it practical to isolate mechanisms before testing them at scale.
+Most post-training papers report benchmark scores on large distributed setups. Big batches, long completions, and asynchronous rollout workers blur the mechanics of individual updates. When a large run stalls or loses entropy two days in, it is hard to tell whether the cause was sparse rewards, off-policy lag, noisy verifiers, or advantage scaling.
 
-## How the six packages fit together
+Shrinking the model to a two-layer transformer on short synthetic sequences lets you inspect every gradient update, importance ratio, and entropy drop on one GPU in minutes. You can isolate one mechanism at a time before spending real compute.
 
-The repository follows one progression from signal existence to update mechanics to structural extensions of the rollout contract.
+## The main bench: reversing 10-bit strings
 
-Before comparing update rules, an online RL run has to clear a more basic threshold: the current policy, the environment, and the rollout budget must jointly produce contrasting rewards. [`learnability_sandbox/`](learnability_sandbox/) studies that upstream boundary, combining an analytically tractable unique-path task with empirical analyses of released chess checkpoints and puzzle curves. It characterizes when a task population has usable gradient signal, why group-RL curves follow log-linear windows, and how pretraining and SFT reshape the reservoir of learnable tasks.
+The core experiments live in [`rl_sandbox/`](rl_sandbox/) and use a minimal sequence task called `token_reversal`. The model sees a 10-token binary prompt (`0` and `1`), followed by a separator token (`<sep>`), and must output the reversed string.
 
-Once batches contain contrasting outcomes, [`rl_sandbox/`](rl_sandbox/) asks how an optimizer should spend them. It pairs small bandit and sequence tasks with a registry of scalar-reward update rules (`PG`, `GRPO`, `DrGRPO`, `DAPOLite`, `TPO`, `DG`, `Kondo`, `ASPO`, `R2VPO`, `TEMPO`, `MaxRL`, and targeted ablations). Its reproduction commands, result tables, and per-method scope notes live under [`rl_sandbox/analysis/`](rl_sandbox/analysis/).
+Because the output softmax covers all three tokens (`0`, `1`, and `<sep>`), a randomly initialized policy starts near 0.67 per-token error and entropy $\ln 3 \approx 1.10$. Learning never to emit `<sep>` and guessing randomly among `0` and `1` gives 0.50 error.
 
-The remaining four packages each step outside the scalar on-policy RL contract where `rl_sandbox` reaches a structural limit:
+Unless noted otherwise, every sweep below trains a two-layer `d_model=64` transformer across three seeds at `batch_size=96` with fractional per-token reward. Full tables live in [`rl_sandbox/analysis/results_matrix.md`](rl_sandbox/analysis/results_matrix.md), and exact reproduction commands live in [`rl_sandbox/analysis/sweep_manifest.md`](rl_sandbox/analysis/sweep_manifest.md).
 
-- **Dense teacher supervision instead of sparse reward:** [`opd_sandbox/`](opd_sandbox/) probes on-policy distillation on toy sequence tasks with a full-support oracle teacher, isolating gradient-estimator variance, top-k support truncation, warmup thresholds, and teacher sharpness.
-- **Crossing the cold boundary with privileged context:** [`pedagogy_sandbox/`](pedagogy_sandbox/) implements Pedagogical RL, where a privileged self-teacher conditioned on the answer learns via GRPO to produce solutions that are both correct and absorbable by a frozen student, which then assimilates them through surprisal-gated imitation. Because each step maintains two policies and two prompt views, it cannot share `rl_sandbox.Batch`.
-- **Preserving candidate diversity under vector rewards:** [`vpo_sandbox/`](vpo_sandbox/) isolates Vector Policy Optimization on a two-objective Pareto bandit. When test-time search selects among multiple candidates, training must score whole candidate sets across sampled scalarizations rather than collapsing onto one compromise answer.
-- **Credit propagation across dynamic rollout trees:** [`rlm_grpo/`](rlm_grpo/) scales beyond toy models to train small causal LMs (0.5–0.6B) with GRPO inside a persistent Python REPL, where root trajectories recursively spawn child sub-agents and tree topology varies from rollout to rollout.
+## What happens when you stress-test post-training updates
 
-## Quick start
+The six sweeps in `rl_sandbox` follow one progression. We start with clean on-policy data, trace how entropy collapses, add off-policy lag and noisy rewards, and finish on partially scored and sparse-reward sequences.
+
+### 1. Clean on-policy updates and why GRPO collapses entropy faster than TPO
+
+| Clean learning curves | Entropy trajectories |
+| --- | --- |
+| ![Clean token-reversal learning curves](rl_sandbox/analysis/figures/influence.png) | ![Entropy and accuracy trajectories](rl_sandbox/analysis/figures/entropy.png) |
+
+On clean `token_reversal` with $G = 8$ completions per prompt and 4 inner optimization epochs per batch, Target Policy Optimization (`TPO`, [arXiv:2604.06159](https://arxiv.org/abs/2604.06159)) reaches 0.24 test error (SD 0.06). It drops fastest early and pulls ahead again after step 200. `GRPO` ([arXiv:2402.03300](https://arxiv.org/abs/2402.03300)) plateaus at 0.35 (SD 0.01), and ungrouped Delightful Policy Gradient (`DG`, [arXiv:2603.14608](https://arxiv.org/abs/2603.14608)) finishes at 0.33 (SD 0.004).
+
+`TPO` does not buy that gain by collapsing policy entropy. It finishes at entropy 0.41, close to `DG` at 0.47, and never drops below 0.1. `GRPO` crosses 0.1 entropy around step 53 (SD 12) and ends at 0.05 despite its default KL penalty (`--grpo_beta 0.04`).
+
+The cleanest comparison is between `TPO` and `GRPO`. Both sample 8 completions $y_1, \dots, y_G$ per prompt $x$ from the frozen rollout policy $\pi_{\text{old}}$, run 4 inner epochs per batch, and compute the same group-standardized advantage from each completion reward $r_i$:
+
+```math
+A_i = \frac{r_i - \mu}{\sigma}
+```
+
+Here $\mu$ and $\sigma$ are the mean and population standard deviation of the rewards within that prompt group.
+
+`GRPO` plugs $A_i$ directly into a token-level clipped policy gradient objective with importance ratio $\rho_t$:
+
+```math
+\rho_t = \frac{\pi_\theta(y_t \mid x, y_{\lt t})}{\pi_{\text{old}}(y_t \mid x, y_{\lt t})}
+```
+
+```math
+\mathcal{J}_{\text{GRPO}}(\theta) = \mathbb{E}\!\left[\min\bigl(\rho_t A_i,\ \mathrm{clip}(\rho_t, 1 - \epsilon, 1 + \epsilon)\, A_i\bigr) - \beta \left(\frac{1}{\rho_t} + \log \rho_t - 1\right)\right]
+```
+
+Two details explain why `GRPO` loses entropy rapidly here. First, Adam (`lr=1e-3`) is nearly invariant to uniform loss scaling, so dividing by $\sigma$ does not simply enlarge every step evenly. Instead, it weights low-variance groups upward relative to noisier groups and shrinks the KL penalty relative to the surrogate by a factor of $\sigma$. On 10-bit reversal at initialization, $\sigma \approx 0.14$, pulling the effective KL weight near 0.006.
+
+Second, this implementation penalizes KL against the current batch's $\pi_{\text{old}}$ rather than a frozen initial reference policy $\pi_{\text{ref}}$. On epoch 1 of each batch, $\rho_t = 1$ identically, so clipping is inactive and the KL gradient is zero. Across steps, $\pi_{\text{old}}$ slides along with $\pi_\theta$, offering no long-range anchor back to high entropy.
+
+`TPO` turns the exact same $A_i$ into a soft target distribution $q$ over the $G$ sampled completions and matches the current candidate distribution $p$ to it by cross-entropy:
+
+```math
+q_i = \frac{\pi_{\text{old}}(y_i \mid x)\exp(A_i / \eta)}{\sum_{j=1}^G \pi_{\text{old}}(y_j \mid x)\exp(A_j / \eta)}, \qquad p_i = \frac{\pi_\theta(y_i \mid x)}{\sum_{j=1}^G \pi_\theta(y_j \mid x)}
+```
+
+```math
+\mathcal{L}_{\text{TPO}}(\theta) = -\sum_{i=1}^G q_i \log p_i, \qquad -\nabla_\theta \mathcal{L}_{\text{TPO}}(\theta) = \sum_{i=1}^G (q_i - p_i)\nabla_\theta \log \pi_\theta(y_i \mid x), \qquad \sum_{i=1}^G |q_i - p_i| \le 2
+```
+
+Because $p$ and $q$ are both probability distributions over the $G$ candidates, every completion weight $q_i - p_i$ stays inside $[-1, 1]$ and their absolute weights sum to at most 2. Better yet, each weight decays smoothly to zero as $p$ approaches $q$ across inner epochs. Both methods ran at their default hyperparameters (`lr=1e-3`, `tpo_eta=1.0`, `grpo_beta=0.04`) without per-method tuning.
+
+The entropy plot also includes `ASPO` ([arXiv:2510.06062](https://arxiv.org/abs/2510.06062)), `R2VPO` ([arXiv:2601.03320](https://arxiv.org/abs/2601.03320)), and `DGEntropyGuard`. Two setup details matter when reading those curves. First, `ASPO` and `R2VPO` ran strictly on-policy (`delay=0`, `inner_epochs=1`), so $\rho_t = 1$ everywhere and neither off-policy ratio rule activates. Both act here as plain policy gradient controls against `DG`. Testing their ratio rules requires `delay > 0` or `inner_epochs > 1`.
+
+Second, they take 1 Adam update per logged step while `GRPO` takes 4. Crossing 0.1 entropy at steps 107–113 actually uses fewer optimizer updates than `GRPO`'s step 53, which equals 212 Adam updates. The verified separation in these sweeps is therefore linear policy gradient (`GRPO` and plain PG) versus self-damping updates (`TPO` and `DG`). `DGEntropyGuard` barely moves final entropy (0.48 vs 0.47). Both `DrGRPO` ([arXiv:2503.20783](https://arxiv.org/abs/2503.20783)) and `DAPOLite` ([arXiv:2503.14476](https://arxiv.org/abs/2503.14476)) are also implemented in `rl_sandbox` for direct follow-up sweeps.
+
+### 2. Off-policy lag and replay: sample age causes collapse, not buffer size
+
+![Replay trajectories under actor lag](rl_sandbox/analysis/figures/replay.png)
+
+Real RL systems rarely train on completely fresh completions. Adding a 4-step off-policy lag (`delay=4`) on `token_reversal` already pushes `DG` down to 0.50 test error, matching random bit guessing, with transient spikes before recovering. The plot begins at step 4 and 0.50 error after four fresh warmup steps eliminate `<sep>`.
+
+Adding a replay buffer of capacity 5 pins every eligible batch to age 4 because `min_age = delay = 4`. With zero spread in sample age, `ReplayDG` (0.50) and `FreshDG` (0.49) match delayed `DG` closely.
+
+Raising buffer capacity to 32 lets mean sample age grow to 16–18 steps. Both `ReplayDG` and `FreshDG` sample from the buffer using the default age-weighted priority (`--replay_priority fresh_delight`, `--replay_age_decay 0.02`). Because `ReplayDG` adds no age decay inside its loss, stale batches drive it to 1.00 error, collapsing onto wrong tokens with 0% accuracy.
+
+Default `FreshDG` still degrades to 0.59 error (SD 0.14). Raising `--replay_age_decay` to 0.5 (`FreshDG decay0.5` in the plot) biases buffer sampling toward newer batches, cutting mean age to 7.4 steps, and shrinks stale loss weights. Together those two changes recover 0.50 error. Full age tables live in [`results_matrix.md`](rl_sandbox/analysis/results_matrix.md#3-age-weighted-replay-token_reversal-delay4).
+
+### 3. Noisy rewards turn surprise weighting against itself
+
+![False-positive reward-noise learning curves](rl_sandbox/analysis/figures/reward_noise.png)
+
+Delightful Policy Gradient (`DG`) gates each token's advantage by how surprising the sampled token was under the current policy:
+
+```math
+g_t = \mathrm{sigmoid}\!\left(\frac{A_t \cdot \bigl(-\log \pi_\theta(y_t \mid x, y_{\lt t})\bigr)}{\eta}\right), \qquad b_t = \sum_a \pi_\theta(a \mid x, y_{\lt t})^2
+```
+
+In ungrouped `DG`, the advantage $A_t = r - b_t$ subtracts that per-token baseline rather than a group mean. Because token surprisal is always non-negative, unlikely successes push the gate toward 1 and receive full credit, while unlikely failures push the gate toward 0.
+
+That asymmetry backfires under false-positive verifier noise. In the `false_positive_rare_token` sweep, 20% of wrong completions that emit `<sep>` receive a fake reward of 1, turning rare mistakes into high-surprisal wins.
+
+Every noise defense trades accuracy against policy entropy, so error must be read beside entropy. `rl_sandbox` injects reward standard deviation $\sigma$ at three places inside `DG`: subtracting it inside the sigmoid gate (`UncertaintyDG`), dividing the advantage by $1 + c \sigma$ with default $c = 1$ (`RewardVarianceDG`), or hard-dropping batches above a cutoff (`FilteredDG`). `UncertaintyDG` (0.40 error, 1.01 entropy) and `RewardVarianceDG` (0.39, 0.79) keep entropy near `DG` (0.38, 0.96) at a small accuracy cost. `ASPO` and `R2VPO` again run strictly on-policy as plain policy gradient controls, edging slightly lower in error (0.37–0.38) while draining entropy to 0.15–0.18.
+
+`FilteredDG` shows how easily a coarse noise estimate confounds an ablation. Without prompt groups, $\sigma$ falls back to the batch-wide reward standard deviation. For any rewards in $[0, 1]$, Popoviciu's inequality bounds $\sigma \le 0.5$. The default cutoff 0.5 therefore passes 100% of batches and reproduces `DG` to four decimal places (0.3778 error, 0.9599 entropy). Dropping the cutoff to 0.2 discards almost every batch and pushes error to 0.65 (SD 0.13).
+
+### 4. Partially scored sequences and supervised correction on sparse chains
+
+| Partially scored sequences (`masked_reversal`) | Supervised correction (`chain_reversal`) |
+| --- | --- |
+| ![Masked-reversal scored and unscored trajectories](rl_sandbox/analysis/figures/partial_credit.png) | ![Reward-chain dense correction trajectories](rl_sandbox/analysis/figures/dense_correction.png) |
+
+On `masked_reversal`, reward scores only the last 5 of 10 output tokens. Per-prefix `TPOToken` drives scored error to 0.00 by step 80 while leaving unscored positions at 0.49, random bit guessing.
+
+Do not read that lead over supervised `CE` (0.27) as a matched sample-efficiency win. `TPOToken` evaluates $96 \times 10 \times 8$ next-token candidates per step against exact token labels over 4 inner epochs, taking 1,200 Adam updates versus 300 for `CE`, while concentrating all reward signal on the 5 scored positions. Because unscored candidate rewards are identically 0 for `TPOToken` and `GRPOToken`, both receive zero reward signal on the prefix and only anchor back toward $\pi_{\text{old}}$ across inner epochs.
+
+`DGToken` trims scored error from 0.33 (`DG`) to 0.29 yet worsens unscored prefix error from 0.47 to 0.63. The cause sits in `DGTokenCreditLoss`, which zeroes the baseline on unscored positions while keeping future scored return-to-go ($\ge 0$) intact. Whenever the suffix earns reward, every unscored prefix token gets a strictly non-negative, uncentered advantage. `TEMPO` ([arXiv:2509.18314](https://arxiv.org/abs/2509.18314)) exits early on all three seeds after 10 consecutive batches lose within-group reward variance. Full details live in [`results_matrix.md`](rl_sandbox/analysis/results_matrix.md#5-partially-scored-sequences-masked_reversal).
+
+When sparse rewards stall learning altogether, as on `chain_reversal` where even supervised `CE` sits near 0.99 exact-match error at step 300, extending training to 1500 steps separates the methods. Two repo-local exact-label prototypes reach zero error ahead of supervised `CE`: `SelfDistillDG` at step 467 and `SCOPELite` at step 533, versus step 733 for `CE`. Both use ground-truth labels as an error-free corrector and train on model-generated prefixes rather than teacher-forced prefixes, cutting exposure bias. Replacing exact labels with a fallible teacher reopens the distillation failure modes studied in [`opd_sandbox/`](opd_sandbox/).
+
+## Where the other five packages take over
+
+Each limit reached in `rl_sandbox` motivates one companion sandbox in this repository:
+
+- **When does binary RL have a learning signal at all?** Group-based RL gets zero gradient whenever all completions for a prompt fail or all succeed. [`learnability_sandbox/`](learnability_sandbox/) studies that pass-rate boundary with an exact tabular task and empirical analyses of released chess checkpoints and `pass@k` curves, tracking how pretraining, mid-training, SFT, and multi-turn environment rules shape what RL can learn.
+- **What breaks when dense feedback comes from a teacher distribution?** [`opd_sandbox/`](opd_sandbox/) isolates on-policy distillation on short reversal tasks with a controlled teacher, measuring gradient variance across sequence lengths, unnormalized top-k truncation collapse, warmup thresholds, and teacher temperature.
+- **How do you learn from an answer-conditioned teacher without shocking the student?** [`pedagogy_sandbox/`](pedagogy_sandbox/) implements Pedagogical RL on a modular-arithmetic toy. A teacher that sees the answer trains with GRPO to write completions that are both correct and plausible under the frozen student, and the student trains on them via gated imitation.
+- **What if test-time search picks from a pool across multiple objectives?** [`vpo_sandbox/`](vpo_sandbox/) implements Vector Policy Optimization on a two-objective Pareto bandit, training policies to emit a diverse set of completions scored across random objective weights instead of collapsing onto one compromise answer.
+- **What if a real LM calls sub-agents recursively inside a Python REPL?** [`rlm_grpo/`](rlm_grpo/) trains 0.5–0.6B causal LMs with GRPO over dynamic multi-turn tool-use trees where a root coordinator spawns child workers on individual documents.
+
+## Two predictions worth testing at larger scale
+
+These small-scale findings suggest two falsifiable tests on 1B-class models.
+
+First, scale pulls on `TPO`'s lead over `GRPO` in opposite directions. A stronger base policy puts mass on fewer plausible completions, giving `TPO`'s soft target less spread to work with. At the same time, richer rewards such as multi-criterion judges or step verifiers add finer gradations for `TPO`'s target to match. A matched-rollout, matched-epoch comparison at 1B scale would show which force wins once base competence is high.
+
+Second, if `GRPO`'s fast entropy collapse at scale is driven primarily by $1/\sigma$ reward standardization rather than clipping width, those two levers should separate cleanly. Holding $\epsilon$ fixed while dropping $1/\sigma$ (`DrGRPO`) should slow entropy decay across model sizes, whereas keeping $1/\sigma$ and tightening $\epsilon$ should have a much smaller effect. If tightening $\epsilon$ slows collapse just as much at scale, multi-epoch ratio drift plays a larger role than this toy captures.
+
+## Quick start and verification
+
+Install the base repository, which includes `python-chess` and covers `rl_sandbox`, `vpo_sandbox`, `pedagogy_sandbox`, `opd_sandbox`, and the analytical and chess-puzzle modules of `learnability_sandbox`:
 
 ```bash
 pip install -e .
+```
 
+Optional extras add model-heavy dependencies:
+
+- `pip install -e ".[lm-bandit]"` for the Hugging Face causal-LM bandit task in `rl_sandbox`
+- `pip install -e ".[rlm]"` for [`rlm_grpo/`](rlm_grpo/)
+- `pip install -e ".[chess-paper]"` for loading released chess checkpoints and fitting `pass@k` histograms in `learnability_sandbox` (`transformers` and `scipy`)
+
+Representative runs across the five toy packages:
+
+```bash
 python -m rl_sandbox.train --task token_reversal --method TPO \
   --batch_size 96 --group_size 8 --inner_epochs 4 \
   --num_steps 300 --eval_every 20 --num_seeds 3
 
 python -m vpo_sandbox.train --method VPOGRPO \
   --batch_size 128 --group_size 8 --num_candidates 3 \
-  --num_steps 300 --eval_every 20 --num_seeds 3
+  --num_steps 500 --eval_every 20 --num_seeds 3
 
 python -m pedagogy_sandbox.train --method PedagogicalRL \
   --batch_size 96 --group_size 8 \
@@ -45,99 +166,13 @@ python -m learnability_sandbox.train \
   --num_steps 200 --num_seeds 3
 ```
 
-The base installation includes `python-chess`, covering `rl_sandbox`, `vpo_sandbox`, `pedagogy_sandbox`, `opd_sandbox`, and the analytical and puzzle-topology modules of `learnability_sandbox`. Optional extras add model-heavy dependencies:
-
-- `pip install -e ".[lm-bandit]"` for the Hugging Face causal-LM bandit task in `rl_sandbox`
-- `pip install -e ".[rlm]"` for [`rlm_grpo/`](rlm_grpo/)
-- `pip install -e ".[chess-paper]"` for loading released chess checkpoints and deconvolving curves in `learnability_sandbox` (`transformers` and `scipy`)
-
-To regenerate the six `rl_sandbox` evidence figures after running the sweeps in [`rl_sandbox/analysis/sweep_manifest.md`](rl_sandbox/analysis/sweep_manifest.md):
+To regenerate the six `rl_sandbox` figures after running the sweeps in [`rl_sandbox/analysis/sweep_manifest.md`](rl_sandbox/analysis/sweep_manifest.md):
 
 ```bash
 python rl_sandbox/analysis/plot_evidence.py
 ```
 
-## Seven design axes behind post-training updates
-
-Post-training papers usually group algorithms by lineage: PPO, GRPO, DPO, rejection sampling, or distillation. That taxonomy often obscures the decision that actually governs a run. Two methods from the same family can make opposite bets on advantage scaling or off-policy weighting, while methods from distant lineages share the same failure mode. A more practical decomposition follows the lifecycle of a training batch across seven design axes.
-
-The first two axes take a collected reward signal as given and ask how to spend it. **Sample weighting** turns each rollout's advantage and surprisal into gradient credit. Plain policy gradient weights linearly by advantage, and GRPO standardizes advantages within each prompt group. Delightful Policy Gradient (`DG`, [arXiv:2603.14608](https://arxiv.org/abs/2603.14608)) gates the advantage by $\mathrm{sigmoid}(\text{advantage} \cdot \text{surprisal} / \eta)$, while `Kondo` ([arXiv:2603.20526](https://arxiv.org/abs/2603.20526)) applies the same gate stochastically before the learner forward pass to screen out low-delight batches. Because surprisal $-\log \pi(a \mid s)$ is non-negative, the gate treats successes and failures asymmetrically: surprising wins saturate near 1 and receive full credit, surprising losses shrink toward 0 and get damped, and predictable outcomes hover near 0.5. Target Policy Optimization (`TPO`) sidesteps reweighting altogether by turning the rollout group into an anchored soft target distribution over sampled candidates. **Credit granularity** then determines whether reward lands on an entire trajectory, on branching points of a rollout tree (`TEMPO`, `rlm_grpo`), or on individual tokens (`DGToken`, `TPOToken`).
-
-The next three axes govern what happens when the signal is stale, noisy, or pushed through an aggressive optimizer. **Staleness and replay** (`ReplayDG`, `FreshDG`) balance variance reduction against policy drift: recycling past rollouts increases effective sample count, but importance ratios become unreliable once the learner moves beyond the actor's freshness window. **Reward uncertainty** arises whenever rewards come from proxy verifiers or judges that produce false positives. `rl_sandbox` holds one uncertainty proxy fixed (reward standard deviation) and injects it at three points: inside the delight gate (`UncertaintyDG`), as a smooth denominator $1 / (1 + c\,\sigma)$ shrinking the advantage (`RewardVarianceDG`), or as a hard keep-or-drop threshold (`FilteredDG`). On the importance-ratio side, `ASPO` ([arXiv:2510.06062](https://arxiv.org/abs/2510.06062)) inverts the ratio on positive-advantage tokens to amplify rare wins under off-policy drift, whereas `R2VPO` ([arXiv:2601.03320](https://arxiv.org/abs/2601.03320)) replaces hard clipping with a ratio-variance penalty so rare breakthroughs are preserved without being zeroed at a clip wall. **Optimization geometry** tracks how normalization, clipping, and KL terms interact over repeated inner epochs, where a poorly matched combination can collapse policy entropy in under a hundred steps while loss curves still look healthy.
-
-The final two axes step outside the scalar update entirely. **Privileged rollout acquisition** (`pedagogy_sandbox/`) asks how to generate trajectories that cross the cold learnability wall without falling outside the student's support. **Candidate-set coverage under vector rewards** (`vpo_sandbox/`) asks how to optimize an entire search pool across multiple trade-offs rather than collapsing onto a single scalarized optimum.
-
-## What the `rl_sandbox` sweeps show
-
-The six findings below come from compact three-seed GPU sweeps at `batch_size=96` on toy sequence tasks. Because absolute error depends on horizon and model capacity, the conclusions rest on method orderings and qualitative failure shapes that held cleanly across seeds. Complete tables reporting mean and sample standard deviation (SD) across seeds live in [`rl_sandbox/analysis/results_matrix.md`](rl_sandbox/analysis/results_matrix.md). `vpo_sandbox` and `pedagogy_sandbox` are newer companion packages documented through their contracts first, and `learnability_sandbox` reports its own seven empirical results in its README.
-
-### 1. Anchored candidate targets beat clipped group policy gradients without burning entropy
-
-On clean `token_reversal` with `group_size=8` and `inner_epochs=4`, `TPO` finishes at 0.24 test error (SD 0.06) compared to 0.35 (SD 0.01) for `GRPO`. Faster collapse does not explain the gap: `TPO` finishes with entropy close to `DG` (0.41 vs 0.47) and never drops below 0.1, whereas `GRPO` crosses 0.1 around step 53.
-
-Both algorithms update on all eight rollouts in every group, so the difference lies in update geometry rather than rollout utilization. `GRPO` applies an independent token-level clipped PPO surrogate to each rollout, pushing every unclipped token by its z-scored reward across all four inner epochs. `TPO` instead solves a local KL-regularized policy-improvement step on the discrete simplex of the $K$ sampled candidates: it constructs the anchored target $q_i \propto p_{\text{old}, i}\exp(\text{skill}_i / \eta)$, where $p_{\text{old}} = \mathrm{softmax}(\log \pi_{\text{old}}(y))$, and fits the current candidate softmax $p$ to $q$ by cross-entropy. The resulting gradient $\sum_i (q_i - p_i)\nabla_\theta \log \pi_\theta(y_i)$ is bounded and naturally self-damping. As the learner shifts probability toward better candidates across inner epochs, $p$ approaches $q$ and the gradient decays smoothly toward zero rather than driving repeatedly into a hard clip boundary.
-
-### 2. Replay stability is governed by sample age, not buffer capacity
-
-On delayed `token_reversal` (`delay=4`), a replay buffer of capacity 5 trains cleanly (0.49–0.50 test error, no collapse), whereas capacity 32 drives unweighted `ReplayDG` to chance (1.00 error). Describing that outcome as a capacity limit mistakes a surface hyperparameter for the underlying mechanism.
-
-Replay trades gradient variance (set by effective sample count) against off-policy bias (set by how far the learner has moved since a batch was sampled). With capacity 5 and minimum delay 4, every eligible batch in the buffer is forced to be exactly 4 steps old, leaving no age spread for freshness weighting to exploit; `FreshDG` accordingly tracks delayed `DG` closely. Expanding capacity to 32 lets mean sample age climb to 16–18 steps, far beyond the learner's freshness window, so averaged updates pull toward obsolete policies and destroy entropy. Adding exponential freshness decay (`--replay_age_decay 0.5`) lowers effective sample age to 7.4 steps and restores delayed-`DG` accuracy (0.50). Buffer capacity alone cannot tell a reader whether replay is in a safe regime; the effective age distribution has to be reported beside it.
-
-### 3. Per-token credit routes existing reward signal; it cannot manufacture signal
-
-On `masked_reversal`, where the reward scores only the trailing suffix, `TPOToken` drives scored-suffix error to 0.00 within 300 steps while unscored prefix positions remain near chance (0.49). `DGToken` also improves the scored suffix over sequence-level `DG` (0.29 vs 0.33), while hurting the unscored prefix (0.63 vs 0.47).
-
-The token-level gradient $\nabla_\theta \log \pi(a_t \mid s_t)\, A_t$ makes the boundary plain. Whenever the reward assigns no credit to a position, $A_t = 0$ and no refinement of credit routing can produce a nonzero update there. Per-token credit pays off when sequence-level attribution is diluting localized reward signal; when the bottleneck is reward silence on part of the problem, changing the credit rule cannot fix it, and only denser supervision or reward shaping can. Reading scored-suffix error without the unscored column hides that distinction completely.
-
-### 4. Reward-noise heuristics choose calibration points on an accuracy-versus-exploration trade-off
-
-Under 20% rare-token false-positive noise (`false_positive_rare_token`), the tension in delight-style updates becomes sharp: on clean tasks, rare surprising wins are genuine breakthroughs, whereas under an asymmetric noisy verifier those same rare surprising wins are disproportionately false positives. No heuristic without ground truth filters noise for free; each trades lost true signal against absorbed false signal, and the cost surfaces in policy entropy as much as in test error.
-
-In this sweep, `UncertaintyDG` and `RewardVarianceDG` keep exploration healthy (1.01 and 0.79 entropy, near `DG`'s 0.96) while paying a modest penalty in error (0.40 and 0.39 vs 0.38). `FilteredDG` highlights how strongly the uncertainty proxy itself can confound a method comparison: in ungrouped runs, the shared proxy falls back to the batch-wide reward standard deviation, turning a per-sample filter into a binary batch switch. At threshold 0.5 almost every batch passes and `FilteredDG` reproduces `DG` (0.38); at threshold 0.2 almost every batch is dropped and error climbs to 0.65.
-
-`ASPO` and `R2VPO` finish with slightly lower error (0.37–0.38) and far lower entropy (0.15 and 0.18). One structural caveat governs how those two rows should be read: because this sweep runs strictly on-policy (`delay=0`, `inner_epochs=1`), the importance ratio is identically 1 on every token, so neither `ASPO`'s ratio inversion nor `R2VPO`'s ratio-variance penalty is active. Both arms therefore act as ungated policy-gradient baselines against gated `DG`, explaining why their error and entropy nearly match each other. Isolating their ratio-handling differences requires off-policy drift (`delay > 0` or `inner_epochs > 1`).
-
-### 5. GRPO entropy collapse begins in group standardization, upstream of ratio clipping
-
-On clean `token_reversal`, `GRPO` drops below 0.1 entropy around step 53 (SD 12), roughly twice as fast as ungated on-policy updates (`ASPO` and `R2VPO` at steps 107–113, where $\rho = 1$ identically). `DG` (0.47 final entropy) and `TPO` (0.41) never collapse across 300 steps, and adding a sampled-action probability guard on top of `DG` (`DGEntropyGuard`) only nudges final entropy from 0.47 to 0.48.
-
-The trigger in `GRPO` is within-group reward standardization, $A_i = (R_i - \mu)/\sigma$. Once a task becomes easy enough that most rollouts in a group agree, $\sigma$ shrinks toward zero and standardization inflates tiny raw reward gaps into order-one advantages. On the first inner epoch, $\pi_\theta = \pi_{\text{old}}$, so the importance ratio is 1 and PPO clipping is completely inactive; easy, low-variance groups therefore dominate the batch gradient relative to noisier groups. Across later inner epochs, clipping zeros gradients once the ratio leaves $[1-\epsilon, 1+\epsilon]$, capping single-step excursion without dampening the amplified advantages inside the trust region or altering their direction. Repeated trust-region-sized steps aligned with minor group noise drain entropy rapidly. This diagnosis matches why recent fixes act upstream of symmetric ratio clipping, dropping $1/\sigma$ normalization (`DrGRPO`) or decoupling clip bounds alongside dynamic group filtering (`DAPO`). Both are implemented in `rl_sandbox` (`DrGRPO`, `DAPOLite`) for direct ablation.
-
-### 6. Dense oracle correction accelerates chain tasks, but the result belongs to the oracle
-
-On `chain_reversal`, 300 steps is under-budget and separates nothing: even supervised `CE` remains near 0.99 exact-match error. Extending to 1500 steps reverses the picture. `SelfDistillDG` first reaches zero exact-match error around step 467 and `SCOPELite` around step 533, finishing 200 to 270 steps ahead of `CE` at step 733.
-
-Two factors produce that lead, and both keep the result from transferring directly to realistic deployments. First, both methods rely on ground-truth task labels as an error-free reviser: `SelfDistillDG` computes its token-level DG advantage, gate, and gate-weighted dense cross-entropy directly from exact labels (bypassing `batch.rewards`), while `SCOPELite` combines trajectory-reward DG with dense cross-entropy on the suffix starting at the first error. Second, both train on actor-generated prefixes whereas supervised `CE` teacher-forces on ground-truth prefixes, which cuts exposure bias under greedy evaluation. Replacing the oracle labels with a fallible learned reviser or process reward model reintroduces the exact teacher-quality and support-mismatch risks isolated in [`opd_sandbox/`](opd_sandbox/). Dense correction becomes a practical lever only if this speedup degrades gracefully as reviser accuracy falls.
-
-## Evidence plots
-
-Means and standard errors across three seeds from [`rl_sandbox/analysis/plot_evidence.py`](rl_sandbox/analysis/plot_evidence.py), plotted as full learning curves so stalls and collapses remain visible.
-
-| Influence | Reward noise |
-| --- | --- |
-| ![Clean token-reversal learning curves](rl_sandbox/analysis/figures/influence.png) | ![False-positive reward-noise learning curves](rl_sandbox/analysis/figures/reward_noise.png) |
-
-| Replay | Partial credit |
-| --- | --- |
-| ![Replay freshness trajectories under delay](rl_sandbox/analysis/figures/replay.png) | ![Masked-reversal scored and unscored trajectories](rl_sandbox/analysis/figures/partial_credit.png) |
-
-| Dense correction | Entropy |
-| --- | --- |
-| ![Reward-chain dense correction trajectories](rl_sandbox/analysis/figures/dense_correction.png) | ![Entropy and accuracy trajectories](rl_sandbox/analysis/figures/entropy.png) |
-
-## Two predictions worth testing at larger scale
-
-These toy mechanisms yield two clean falsifiable predictions for larger models.
-
-First, scale pushes on `TPO`'s lead over `GRPO` from opposite directions. A stronger base policy concentrates probability mass tightly around a few plausible continuations, leaving less candidate spread for `TPO`'s simplex target to exploit. At the same time, richer reward signals such as multi-criterion judges or step-level verifiers put finer structure into `TPO`'s soft targets. A matched-rollout comparison on a 1B-class model would show which force wins once base competence is high.
-
-Second, if `GRPO`'s entropy collapse truly originates in $1/\sigma$ standardization rather than trust-region width, the two interventions should separate cleanly at scale. Holding the clip band fixed while removing reward-std normalization (`DrGRPO`) should slow entropy decay across base-model sizes, whereas keeping standardization and tightening $\epsilon$ should barely move it. If tightening the clip slows decay comparably at scale, then multi-epoch ratio drift plays a larger role than the toy captures. That outcome is equally useful because it localizes where the small-scale mechanism stops transferring.
-
-## Scope and verification
-
-Every method in `rl_sandbox` preserves the core update rule, credit scheme, and normalization of its published counterpart while stripping out distributed rollout workers, learned critics, and production serving layers. Where a configuration violates an estimator's mathematical validity regime, such as running `MaxRL` on continuous rewards or `LogGrowth` on multi-step sequences, the trainer raises an error rather than logging misleading curves. Exact scoping details appear in [`rl_sandbox/analysis/implementation_scope.md`](rl_sandbox/analysis/implementation_scope.md).
-
-The companion packages apply the same discipline. `vpo_sandbox` faithfully implements VPO's set-reward estimator on a toy Pareto bandit without large-LM domains; `pedagogy_sandbox` retains privileged teacher GRPO, product-form spike-aware learnability, and surprisal-gated assimilation on modular arithmetic; `opd_sandbox` holds teacher quality fixed with an oracle distribution so distillation mechanics stay legible; and `learnability_sandbox` combines its closed-form analytical environment with pinned released chess checkpoints and curves.
+Every method in `rl_sandbox` keeps the core update rule, advantage formula, and normalization of its published paper while omitting distributed rollout workers, learned value networks, and serving stacks. Invalid configurations, such as `MaxRL` on continuous rewards or `LogGrowth` on sequences, raise an error instead of running silently. Exact scope notes live in [`rl_sandbox/analysis/implementation_scope.md`](rl_sandbox/analysis/implementation_scope.md). `vpo_sandbox`, `pedagogy_sandbox`, and `rlm_grpo` document their algorithms and interfaces without multi-seed sweep tables yet, while `opd_sandbox` and `learnability_sandbox` carry their empirical analyses inside their own folders.
 
 Quick smoke verification across all packages:
 
