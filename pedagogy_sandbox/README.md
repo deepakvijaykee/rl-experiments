@@ -33,7 +33,7 @@ Here $\lambda$ is `--learnability_lambda`. Multiplying the two factors enforces 
 The penalty itself avoids a weakness of sequence-averaged negative log-likelihood. A completion that looks plausible on most positions but jumps through one nearly impossible token is still hard to imitate, yet averaging across all positions hides that single jump. `spike_learnability` measures each token's log-probability gap below the student's top choice:
 
 ```math
-\text{gap}_t = \max_a \log \pi_\theta(a \mid x, y_{<t}) - \log \pi_\theta(y_t \mid x, y_{<t})
+\text{gap}_t = \max_a \log \pi_\theta(a \mid x, y_{\lt t}) - \log \pi_\theta(y_t \mid x, y_{\lt t})
 ```
 
 This gap is 0 when $\pi_\theta$ already ranks the teacher's token first and grows as the teacher moves off the mode of $\pi_\theta$. A length-normalized log-sum-exp at inverse temperature $\beta$ (`--spike_beta`, distinct from the KL coefficient in `rl_sandbox`) aggregates those gaps across positions:
@@ -49,7 +49,7 @@ As $\beta \to 0$, this reduces to the mean gap. At larger $\beta$ (default 5.0),
 In the imitation step, $\pi_\theta$ trains on teacher completions under stop-gradient token weights normalized per completion:
 
 ```math
-w_t = \mathrm{sigmoid}\bigl(\kappa\,(\log \pi_\theta(y_t \mid x, y_{<t}) - \gamma)\bigr), \qquad \mathcal{L}_{\text{imitation}}(\theta) = -\frac{\sum_{t=1}^{T} \mathrm{sg}(w_t)\,\log \pi_\theta(y_t \mid x, y_{<t})}{\sum_{t=1}^{T} \mathrm{sg}(w_t)}
+w_t = \mathrm{sigmoid}\bigl(\kappa\,(\log \pi_\theta(y_t \mid x, y_{\lt t}) - \gamma)\bigr), \qquad \mathcal{L}_{\text{imitation}}(\theta) = -\frac{\sum_{t=1}^{T} \mathrm{sg}(w_t)\,\log \pi_\theta(y_t \mid x, y_{\lt t})}{\sum_{t=1}^{T} \mathrm{sg}(w_t)}
 ```
 
 Here $\kappa$ is `--gate_kappa` and $\gamma$ is `--gate_gamma`. Weights are recomputed under the current $\pi_\theta$ on every batch so gating tracks what the student currently knows.

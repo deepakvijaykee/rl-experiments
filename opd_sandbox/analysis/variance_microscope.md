@@ -50,7 +50,7 @@ Because `sequence_pg` sums across $T$ tokens per completion while `token_pg` and
 The extra $O(T^2)$ blowup comes from summing a nonzero-mean reward. On-policy ($\pi_{\text{old}} = \pi_\theta$), each per-token reverse-KL reward has strictly negative expectation whenever the student differs from the teacher:
 
 ```math
-r_u = \log \pi_{\text{teacher}}(y_u \mid x, y_{<u}) - \log \pi_{\text{old}}(y_u \mid x, y_{<u}), \qquad \mathbb{E}[r_u] = -D_{\text{KL}}(\pi_\theta \Vert \pi_{\text{teacher}}) < 0
+r_u = \log \pi_{\text{teacher}}(y_u \mid x, y_{\lt u}) - \log \pi_{\text{old}}(y_u \mid x, y_{\lt u}), \qquad \mathbb{E}[r_u] = -D_{\text{KL}}(\pi_\theta \Vert \pi_{\text{teacher}}) \lt 0
 ```
 
 Summing forward into the return $R_t = \sum_{u=t}^{T} r_u$ makes the magnitude of $R_t$ grow linearly with remaining length $T - t + 1$, so $\mathbb{E}[R_t^2]$ grows as $O(T^2)$. Summing $T$ score terms weighted by $R_t$ then compounds into cubic variance growth $O(T^3)$, matching the measured slope of 2.77. Summing analytically over the vocabulary (`full_vocab_rkl`) removes token-sampling variance altogether, while keeping credit one-step at $\gamma = 0$ (`token_pg`) pays only a constant 4–5× sampling tax and avoids the horizon blowup.

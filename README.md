@@ -39,7 +39,7 @@ Here $\mu$ and $\sigma$ are the mean and population standard deviation of the re
 `GRPO` plugs $A_i$ directly into a token-level clipped policy gradient objective with importance ratio $\rho_t$:
 
 ```math
-\rho_t = \frac{\pi_\theta(y_t \mid x, y_{<t})}{\pi_{\text{old}}(y_t \mid x, y_{<t})}
+\rho_t = \frac{\pi_\theta(y_t \mid x, y_{\lt t})}{\pi_{\text{old}}(y_t \mid x, y_{\lt t})}
 ```
 
 ```math
@@ -85,7 +85,7 @@ Default `FreshDG` still degrades to 0.59 error (SD 0.14). Raising `--replay_age_
 Delightful Policy Gradient (`DG`) gates each token's advantage by how surprising the sampled token was under the current policy:
 
 ```math
-g_t = \mathrm{sigmoid}\!\left(\frac{A_t \cdot \bigl(-\log \pi_\theta(y_t \mid x, y_{<t})\bigr)}{\eta}\right), \qquad b_t = \sum_a \pi_\theta(a \mid x, y_{<t})^2
+g_t = \mathrm{sigmoid}\!\left(\frac{A_t \cdot \bigl(-\log \pi_\theta(y_t \mid x, y_{\lt t})\bigr)}{\eta}\right), \qquad b_t = \sum_a \pi_\theta(a \mid x, y_{\lt t})^2
 ```
 
 In ungrouped `DG`, the advantage $A_t = r - b_t$ subtracts that per-token baseline rather than a group mean. Because token surprisal is always non-negative, unlikely successes push the gate toward 1 and receive full credit, while unlikely failures push the gate toward 0.
